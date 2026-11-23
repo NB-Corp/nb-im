@@ -150,7 +150,9 @@ function buildTelegram(spec: TelegramSpec, store: SessionCursorStore, key: strin
   const adapter = {
     platform: 'telegram' as const,
     instance_id: spec.instance_id,
-    get account(): SessionAccount { return { platform: 'telegram', account_id: accountId }; },
+    get account(): SessionAccount {
+      return { platform: 'telegram', account_id: accountId, ...(selfUsername ? { username: selfUsername } : {}) };
+    },
     limits: LIMITS,
     get state() { return run.state; },
     get connection_detail() { return run.detail; },

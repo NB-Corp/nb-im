@@ -36,7 +36,7 @@ test('Telegram receive, cursor, duplicate, send, edit, callback, media, cancel, 
   const transport: TelegramBotTransport = {
     async call(request, signal) {
       calls.push(request);
-      if (request.method === 'getMe') return { http_status: 200, body: { ok: true, result: { id: 42 } } };
+      if (request.method === 'getMe') return { http_status: 200, body: { ok: true, result: { id: 42, username: 'vibe_notify_bot' } } };
       if (request.method === 'getWebhookInfo') return { http_status: 200, body: { ok: true, result: { url: '' } } };
       if (request.method === 'getUpdates') {
         updates += 1;
@@ -86,6 +86,8 @@ test('Telegram receive, cursor, duplicate, send, edit, callback, media, cancel, 
   await started;
   for (let i = 0; i < 30 && seen.length < 3; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
   assert.equal(sawReconnecting, true);
+  assert.equal(adapter.account.account_id, '42');
+  assert.equal(adapter.account.username, 'vibe_notify_bot');
   assert.equal(seen[0]?.event_key, 'tg:42:7');
   assert.equal(seen[0]?.payload.type === 'text' && seen[0].payload.text, 'hello');
   assert.equal(store.values.get('nb-im-session:tg.main'), '{"v":1,"offset":10}');

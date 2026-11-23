@@ -34,6 +34,7 @@ export type SessionMediaKind = 'image' | 'file' | 'voice' | 'audio' | 'video';
 export interface SessionAccount {
   platform: SessionPlatformId;
   account_id: string;
+  username?: string;
 }
 export interface SessionPeer {
   chat_id: string;
