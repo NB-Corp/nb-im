@@ -115,7 +115,7 @@ All three new adapters receive/send text, images, files, audio and video bytes; 
 
 **Voice notes are distinct from audio.** The new adapters recognize native inbound Discord voice attachments and Matrix voice markers, but reject outbound `kind:'voice'` with `${platform}_native_voice_unsupported`. They do not invent duration, waveform or codec metadata. Use explicit `kind:'audio'` to send an ordinary attachment in Discord/Slack or `m.audio` in Matrix; that is not a native voice-note promise. Existing Telegram/Feishu/OneBot/WeChat voice behavior is unchanged. The old four adapters reject the newly added `audio`/`video` kinds instead of silently coercing them to an image or file.
 
-`auth_expired` requires replacing credentials and reacquiring the session. Transient receive failures use the existing bounded reconnect backoff and expose redacted `connection_detail`. `stop()` aborts owned receive work and in-flight sends that use the session signal; stopped instances are removed from the shared pool.
+`auth_expired` requires replacing credentials and reacquiring the session. Telegram enters `conflict` immediately when an active webhook is reported, and retries transient `getUpdates` `409` responses with bounded backoff before stopping in `conflict` on sustained polling contention. Transient receive failures use the existing bounded reconnect backoff and expose redacted `connection_detail`. `stop()` aborts owned receive work and in-flight sends that use the session signal; stopped instances are removed from the shared pool.
 
 ## Custom channels (script)
 

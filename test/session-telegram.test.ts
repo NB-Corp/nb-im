@@ -222,34 +222,115 @@ test('Telegram normal and edited messages preserve source metadata without extra
   assert.ok(calls.slice(3).every((call) => call.method === 'getUpdates'));
 });
 test('Telegram webhook and poll conflict do not delete the webhook', async () => {
-  for (const mode of ['info', 'poll'] as const) {
+  for (const mode of ['info', 'poll-webhook-desc', 'poll-webhook-info', 'poll-sustained'] as const) {
     const calls: string[] = [];
+    let webhookChecks = 0;
+    let pollCalls = 0;
     const transport: TelegramBotTransport = {
       async call(request) {
         calls.push(request.method);
         if (request.method === 'getMe') return { http_status: 200, body: { ok: true, result: { id: 1 } } };
         if (request.method === 'getWebhookInfo') {
-          return mode === 'info' ? { http_status: 200, body: { ok: true, result: { url: 'https://example.com/hook' } } } :
+          webhookChecks += 1;
+          const hasHook = mode === 'info' || (mode === 'poll-webhook-info' && webhookChecks >= 2);
+          return hasHook ? { http_status: 200, body: { ok: true, result: { url: 'https://example.com/hook' } } } :
             { http_status: 200, body: { ok: true, result: { url: '' } } };
         }
-        return { http_status: 409, body: { ok: false, error_code: 409, description: 'Conflict: terminated by setWebhook' } };
+        pollCalls += 1;
+        return {
+          http_status: 409,
+          body: {
+            ok: false,
+            error_code: 409,
+            description: mode === 'poll-webhook-desc'
+              ? 'Conflict: terminated by setWebhook'
+              : 'Conflict: terminated by other getUpdates request; make sure that only one bot instance is running',
+          },
+        };
       },
       async download() { return { ok: false }; },
     };
+    const tokenSuffix = {
+      info: '111111:AAAAAAAAAAAAAAAAAAAA',
+      'poll-webhook-desc': '222222:BBBBBBBBBBBBBBBBBBBB',
+      'poll-webhook-info': '777777:GGGGGGGGGGGGGGGGGGGG',
+      'poll-sustained': '888888:HHHHHHHHHHHHHHHHHHHH',
+    }[mode];
     const adapter = createTelegramSessionAdapter({ platform: 'telegram', instance_id: `tg.${mode}`,
-      token: mode === 'info' ? '111111:AAAAAAAAAAAAAAAAAAAA' : '222222:BBBBBBBBBBBBBBBBBBBB',
-      transport, retry_ms: 0 }, memory());
+      token: tokenSuffix, transport, retry_ms: 0 }, memory());
     await adapter.start({ async admit() { return { decision: 'accepted' }; } });
     try {
-      for (let i = 0; i < 20 && adapter.state !== 'conflict'; i += 1) {
+      for (let i = 0; i < 40 && adapter.state !== 'conflict'; i += 1) {
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
       assert.equal(adapter.state, 'conflict');
       assert.equal(calls.includes('deleteWebhook'), false);
-      assert.equal(calls.includes('getUpdates'), mode === 'poll');
+      if (mode === 'info') assert.equal(pollCalls, 0);
+      if (mode === 'poll-webhook-desc' || mode === 'poll-webhook-info') assert.equal(pollCalls, 1);
+      if (mode === 'poll-sustained') assert.equal(pollCalls, 6);
     } finally {
       await adapter.stop();
     }
+  }
+});
+test('Telegram recovers from transient getUpdates 409 poll overlap and resets conflict budget', async () => {
+  let polls = 0;
+  let sawConflictBackoff = false;
+  const store = memory();
+  const events: SessionInbound[] = [];
+  const transport: TelegramBotTransport = {
+    async call(request, signal) {
+      if (request.method === 'getMe') return { http_status: 200, body: { ok: true, result: { id: 99, username: 'OverlapBot' } } };
+      if (request.method === 'getWebhookInfo') {
+        if (polls >= 1 && polls <= 5 && adapter.state === 'reconnecting' && adapter.connection_detail?.errcode === 409) {
+          sawConflictBackoff = true;
+        }
+        return { http_status: 200, body: { ok: true, result: { url: '' } } };
+      }
+      if (request.method === 'getUpdates') {
+        polls += 1;
+        // 5 consecutive 409s (the full retry budget), then 200 OK resets the budget, then 2 more 409s still recover.
+        if ((polls >= 1 && polls <= 5) || (polls >= 7 && polls <= 8)) {
+          return {
+            http_status: 409,
+            body: { ok: false, error_code: 409, description: 'Conflict: terminated by other getUpdates request' },
+          };
+        }
+        if (polls === 6) {
+          return { http_status: 200, body: { ok: true, result: [
+            update(21, { message: { message_id: 1, text: 'first-wave', chat: { id: 9, type: 'private' }, from: { id: 8 } } }),
+          ] } };
+        }
+        if (polls === 9) {
+          return { http_status: 200, body: { ok: true, result: [
+            update(22, { message: { message_id: 2, text: 'second-wave', chat: { id: 9, type: 'private' }, from: { id: 8 } } }),
+          ] } };
+        }
+        return hang(signal);
+      }
+      throw new Error(`unexpected method: ${request.method}`);
+    },
+    async download() { return { ok: false }; },
+  };
+  const adapter = createTelegramSessionAdapter({
+    platform: 'telegram',
+    instance_id: 'tg.poll-overlap',
+    token: '999999:IIIIIIIIIIIIIIIIIIII',
+    transport,
+    retry_ms: 0,
+  }, store);
+  try {
+    await adapter.start({ async admit(event) { events.push(event); return { decision: 'accepted' }; } });
+    for (let i = 0; i < 60 && events.length < 2; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(events.length, 2);
+    assert.equal(sawConflictBackoff, true);
+    assert.equal(adapter.state, 'running');
+    assert.equal(adapter.connection_detail, undefined);
+    assert.equal(store.values.get('nb-im-session:tg.poll-overlap'), '{"v":1,"offset":23}');
+  } finally {
+    await adapter.stop();
   }
 });
 test('Telegram oversize photo is not downloaded and a bad file path is refused', async () => {

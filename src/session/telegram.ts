@@ -10,6 +10,7 @@ import { sessionFingerprint, shareSession } from './registry.ts';
 import { createTelegramBotTransport } from './telegram-http.ts';
 
 const TOKEN = /^[0-9]{1,20}:[A-Za-z0-9_-]{20,128}$/u;
+const POLL_CONFLICT_RETRIES = 5;
 const VOICE_MIME = ['audio/ogg', 'audio/opus', 'audio/mpeg', 'audio/mp4', 'audio/x-m4a', 'audio/m4a'] as const;
 const IMAGE_MIME = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif']);
 const LIMITS: SessionLimits = {
@@ -165,6 +166,16 @@ function buildTelegram(spec: TelegramSpec, store: SessionCursorStore, key: strin
   async function call(request: TelegramCall, signal: AbortSignal) {
     return readCall(await transport.call(request, signal));
   }
+  async function probeWebhookState(signal: AbortSignal): Promise<'conflict' | 'auth_expired' | 'none'> {
+    const info = await call({ method: 'getWebhookInfo' }, signal).catch(() => undefined);
+    if (!info || signal.aborted) return 'none';
+    if (!info.ok) {
+      if (info.status === 401) return 'auth_expired';
+      return info.status === 409 || webhookConflict(info.description) ? 'conflict' : 'none';
+    }
+    const hookUrl = record(info.result)?.url;
+    return typeof hookUrl === 'string' && hookUrl.length > 0 ? 'conflict' : 'none';
+  }
   async function poll(signal: AbortSignal, sink: SessionSink): Promise<void> {
     if (signal.aborted) return;
     if (!TOKEN.test(spec.token)) { run.state = 'auth_expired'; return; }
@@ -204,6 +215,7 @@ function buildTelegram(spec: TelegramSpec, store: SessionCursorStore, key: strin
     const url = record(hook.result)?.url;
     if (typeof url === 'string' && url.length > 0) { run.state = 'conflict'; return; }
     let offset = await loadOffset(store, scope);
+    let pollConflicts = 0;
     run.state = 'running';
     while (!signal.aborted) {
       let page: TelegramSuccess | TelegramFailure;
@@ -219,11 +231,20 @@ function buildTelegram(spec: TelegramSpec, store: SessionCursorStore, key: strin
       }
       if (signal.aborted) return;
       if (!page.ok) {
-        if (page.status === 409) { run.state = 'conflict'; return; }
         if (page.status === 401) { run.state = 'auth_expired'; return; }
+        if (page.status === 409) {
+          if (webhookConflict(page.description)) { run.state = 'conflict'; return; }
+          const hookState = await probeWebhookState(signal);
+          if (signal.aborted) return;
+          if (hookState !== 'none') { run.state = hookState; return; }
+          if (++pollConflicts > POLL_CONFLICT_RETRIES) { run.state = 'conflict'; return; }
+          await run.reconnect({ code: 'api_error', errcode: 409 }, signal);
+          continue;
+        }
         await run.reconnect({ code: 'api_error', errcode: page.status }, signal);
         continue;
       }
+      pollConflicts = 0;
       if (run.state !== 'running') run.state = 'running';
       const list = Array.isArray(page.result) ? page.result : [];
       let paused = false;
