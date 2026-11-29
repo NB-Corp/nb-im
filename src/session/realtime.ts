@@ -1,6 +1,6 @@
 import type { RealtimeConnection, RealtimeRequest, SessionAdapter, SessionCursorStore,
   SessionInbound, SessionInboundPart, SessionMediaKind, SessionOutbound, SessionReceipt, SessionSpec } from './contract.ts';
-import { accepted, cursorScope, delay, failed, isAbort, unknownReceipt } from './contract.ts';
+import { accepted, createRecentEventKeySet, cursorScope, delay, failed, isAbort, unknownReceipt } from './contract.ts';
 import { createSessionRun } from './loop.ts';
 import { sessionFingerprint, shareSession } from './registry.ts';
 
@@ -167,7 +167,7 @@ export function createRealtimeSessionAdapter(spec: RealtimeSpec, store: SessionC
     let liveSignal: AbortSignal | undefined;
     // Serialize duplicates while a sink has deferred one. Store only bounded event keys, never media/secrets.
     let chain: Promise<void> = Promise.resolve();
-    let recent: string[] = [];
+    const recent = createRecentEventKeySet();
     const adapter: SessionAdapter = {
       platform: spec.platform, instance_id: spec.instance_id,
       get account() { return { platform: spec.platform, account_id: accountId }; },
@@ -176,8 +176,7 @@ export function createRealtimeSessionAdapter(spec: RealtimeSpec, store: SessionC
       get state() { return run.state; }, get connection_detail() { return run.detail; },
       start: (sink) => run.start(async (signal) => {
         liveSignal = signal;
-        const saved = await store.load(`${scope}:recent`);
-        if (saved) { try { const value: unknown = JSON.parse(saved); if (Array.isArray(value)) recent = value.filter((s): s is string => typeof s === 'string').slice(-512); } catch { /* Old/invalid dedup state is not a cursor. */ } }
+        recent.load(await store.load(`${scope}:recent`));
         while (!signal.aborted) {
           try {
             await connection.run({
@@ -193,7 +192,7 @@ export function createRealtimeSessionAdapter(spec: RealtimeSpec, store: SessionC
                   const baseKey = `${spec.platform}:${accountId}:${message.id}`;
                   const eventKey = `${baseKey}:0`;
                   const count = message.op === 'retract' || message.files.length ? 1 : (message.text ? 1 : 0);
-                  if (!count || recent.includes(eventKey)) return;
+                  if (!count || recent.has(eventKey)) return;
                   const captionField = message.text ? { caption: message.text } : {};
                   let payload: SessionInbound['payload'];
                   if (!message.files.length) {
@@ -249,9 +248,8 @@ export function createRealtimeSessionAdapter(spec: RealtimeSpec, store: SessionC
                   while (!signal.aborted) {
                     const admitted = await sink.admit(inbound).catch(() => ({ decision: 'defer' as const }));
                     if (admitted.decision === 'accepted') {
-                      const next = [...recent, eventKey].slice(-512);
-                      await store.save(`${scope}:recent`, JSON.stringify(next));
-                      recent = next;
+                      recent.add(eventKey);
+                      await store.save(`${scope}:recent`, recent.toJSON());
                       break;
                     }
                     await delay(spec.retry_ms ?? 1000, signal);
@@ -275,6 +273,7 @@ export function createRealtimeSessionAdapter(spec: RealtimeSpec, store: SessionC
     const run = createSessionRun(key, adapter, spec.retry_ms);
     async function send(message: SessionOutbound, signal?: AbortSignal): Promise<SessionReceipt> {
       if (signal?.aborted || liveSignal?.aborted) return failed('cancelled', 'cancelled');
+      if (message.type === 'retract') return failed('unsupported', `${spec.platform}_retract_unsupported`);
       if (message.type === 'callback_ack' || ((message.type === 'text' || message.type === 'edit_text') && message.buttons?.length)) {
         return failed('unsupported', `${spec.platform}_buttons_unsupported`);
       }

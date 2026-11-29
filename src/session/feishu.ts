@@ -1,7 +1,7 @@
 import type { FeishuConnection, FeishuRequest, FeishuResponse, SessionAccount, SessionAdapter,
-  SessionAdmit, SessionButton, SessionCursorStore, SessionIdentity, SessionInbound, SessionInboundPart,
-  SessionLimits, SessionMedia, SessionMediaKind, SessionOutbound, SessionReceipt, SessionSink,
-  SessionSpec, SessionTarget } from './contract.ts';
+  SessionAdmit, SessionButton, SessionCardOptions, SessionChatKind, SessionCursorStore, SessionIdentity, SessionInbound,
+  SessionInboundPart, SessionLimits, SessionMedia, SessionMediaKind, SessionOutbound, SessionReceipt,
+  SessionSink, SessionSpec, SessionTarget } from './contract.ts';
 import { FEISHU_CARD_UTF8_BYTES, FEISHU_FILE_BYTES, FEISHU_IMAGE_BYTES, FEISHU_TEXT_UTF8_BYTES,
   accepted, cursorScope, delay, failed, feishuTextContent, isAbort, unknownReceipt,
   utf8Size } from './contract.ts';
@@ -122,13 +122,120 @@ function parseContent(content: unknown): Record<string, unknown> | undefined {
   }
   return record(content);
 }
-function cardBody(text: string, buttons: readonly SessionButton[], topicId?: string): string {
-  return JSON.stringify({ schema: '2.0', body: { elements: [
-    { tag: 'markdown', content: text },
-    ...buttons.map((button) => ({ tag: 'button',
+function validButtonUrl(value: string | undefined): value is string {
+  return typeof value === 'string' && /^https?:\/\/\S+$/iu.test(value);
+}
+function validCardButton(button: SessionButton): boolean {
+  if (button.label.trim().length === 0) return false;
+  const hasData = typeof button.data === 'string' && button.data.length > 0;
+  const hasUrl = validButtonUrl(button.url);
+  return hasData || hasUrl;
+}
+function cardImageElement(imgKey: string, altText: string): Record<string, unknown> {
+  return { tag: 'img', img_key: imgKey, preview: true, mode: 'fit_horizontal', alt: { tag: 'plain_text', content: altText } };
+}
+function feishuPostContent(text: string, imageKeys: readonly string[]): string {
+  const paragraphs: Record<string, unknown>[][] = [];
+  const linkRe = /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/gu;
+  const lines = text.replace(/\r\n/gu, '\n').split('\n');
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i]!;
+    if (rawLine.length === 0) {
+      if (paragraphs.length > 0 && i < lines.length - 1) {
+        paragraphs.push([{ tag: 'text', text: '' }]);
+      }
+      continue;
+    }
+    const lineNodes: Record<string, unknown>[] = [];
+    let last = 0;
+    for (const match of rawLine.matchAll(linkRe)) {
+      const start = match.index ?? 0;
+      if (start > last) lineNodes.push({ tag: 'text', text: rawLine.slice(last, start) });
+      lineNodes.push({ tag: 'a', text: match[1]!, href: match[2]! });
+      last = start + match[0].length;
+    }
+    if (last < rawLine.length) lineNodes.push({ tag: 'text', text: rawLine.slice(last) });
+    if (lineNodes.length > 0) paragraphs.push(lineNodes);
+  }
+  for (const imageKey of imageKeys) {
+    paragraphs.push([{ tag: 'img', image_key: imageKey }]);
+  }
+  return JSON.stringify({ zh_cn: { content: paragraphs } });
+}
+function cardBody(
+  text: string,
+  buttons: readonly SessionButton[] | undefined,
+  topicId?: string,
+  imageKeys: readonly string[] = [],
+  card?: SessionCardOptions,
+  chatKind?: SessionChatKind,
+): string {
+  const elements: Record<string, unknown>[] = [];
+  const labels = card?.image_labels ?? [];
+  if (imageKeys.length >= 2 && card?.layout === 'ab_columns') {
+    const columns = imageKeys.slice(0, 2).map((imgKey, idx) => {
+      const label = labels[idx]?.trim() || '';
+      const colElements: Record<string, unknown>[] = [];
+      if (label) colElements.push({ tag: 'markdown', content: `**${label}**` });
+      colElements.push(cardImageElement(imgKey, label || `方案 ${idx === 0 ? 'A' : 'B'}`));
+      return { tag: 'column', width: 'weighted', weight: 1, vertical_align: 'top', elements: colElements };
+    });
+    elements.push({ tag: 'column_set', flex_mode: 'bisect', background_style: 'default', horizontal_spacing: 'small', columns });
+    for (let idx = 2; idx < imageKeys.length; idx += 1) {
+      const label = labels[idx]?.trim() || '';
+      if (label) elements.push({ tag: 'markdown', content: `**${label}**` });
+      elements.push(cardImageElement(imageKeys[idx]!, label || `图片 ${idx + 1}`));
+    }
+  } else {
+    for (let idx = 0; idx < imageKeys.length; idx += 1) {
+      const label = labels[idx]?.trim() || '';
+      if (label) elements.push({ tag: 'markdown', content: `**${label}**` });
+      elements.push(cardImageElement(imageKeys[idx]!, label || `图片 ${idx + 1}`));
+    }
+  }
+  elements.push({ tag: 'markdown', content: text });
+  const btnList = buttons ?? [];
+  const toButtonEl = (button: SessionButton, fill: boolean): Record<string, unknown> => {
+    const behavior = typeof button.data === 'string' && button.data.length > 0
+      ? { type: 'callback', value: { k: button.data, ...(topicId ? { topic_id: topicId } : {}), ...(chatKind ? { chat_kind: chatKind } : {}) } }
+      : { type: 'open_url', default_url: button.url };
+    return {
+      tag: 'button',
       text: { tag: 'plain_text', content: button.label },
-      behaviors: [{ type: 'callback', value: { k: button.data, topic_id: topicId } }] })),
-  ] } });
+      ...(button.style ? { type: button.style } : {}),
+      ...(fill ? { width: 'fill' } : {}),
+      behaviors: [behavior],
+    };
+  };
+  if (btnList.length === 1) {
+    elements.push(toButtonEl(btnList[0]!, false));
+  } else if (btnList.length >= 2) {
+    const hasLongLabel = btnList.some((b) => [...b.label.trim()].length > 10);
+    const perRow = hasLongLabel || btnList.length > 4 ? 2 : btnList.length;
+    for (let i = 0; i < btnList.length; i += perRow) {
+      const slice = btnList.slice(i, i + perRow);
+      elements.push({
+        tag: 'column_set',
+        flex_mode: 'none',
+        background_style: 'default',
+        horizontal_spacing: 'small',
+        columns: slice.map((button) => ({
+          tag: 'column',
+          width: 'weighted',
+          weight: 1,
+          vertical_align: 'center',
+          elements: [toButtonEl(button, true)],
+        })),
+      });
+    }
+  }
+  const payload: Record<string, unknown> = {
+    schema: '2.0',
+    config: { wide_screen_mode: true },
+    ...(card?.title ? { header: { title: { tag: 'plain_text', content: card.title }, template: card.template ?? 'blue' } } : {}),
+    body: { elements },
+  };
+  return JSON.stringify(payload);
 }
 function fileTypeOf(filename: string): string {
   const ext = filename.toLowerCase().split('.').pop() ?? '';
@@ -325,14 +432,29 @@ function buildFeishu(spec: FeishuSpec, store: SessionCursorStore, key: string): 
       typeof data.open_chat_id === 'string' ? data.open_chat_id : '';
     const operator = record(data.operator);
     const sender = typeof operator?.open_id === 'string' ? operator.open_id : '0';
+    const senderUnionId = typeof operator?.union_id === 'string' && safeId(operator.union_id) ? operator.union_id : undefined;
     const topic = typeof record(value)?.topic_id === 'string' ? record(value)?.topic_id as string : '0';
-    const identity: SessionIdentity = { ...account, chat_id: chatId, sender_id: sender, topic_id: topic };
-    const decision = await admitOrRetry(eventOf(eventKey, eventId || messageId, identity, {
+    const rawKind = record(value)?.chat_kind;
+    const chatKind = rawKind === 'private' ? 'private' as const : rawKind === 'group' ? 'group' as const : undefined;
+    const identity: SessionIdentity = {
+      ...account,
+      chat_id: chatId,
+      sender_id: sender,
+      ...(senderUnionId ? { sender_union_id: senderUnionId } : {}),
+      topic_id: topic,
+      ...(chatKind ? { chat_kind: chatKind } : {}),
+    };
+    const inbound = eventOf(eventKey, eventId || messageId, identity, {
       type: 'callback', callback_id: eventKey, data: callbackData,
       ...(messageId ? { message_id: messageId } : {}),
-    }), sink);
+    });
+    const decision = await admitOrRetry(
+      messageId && safeId(messageId) ? { ...inbound, reply_to_message_id: messageId } : inbound,
+      sink,
+    );
     const ack = decision.decision === 'accepted' && decision.callback_ack ? decision.callback_ack : 'ok';
-    return { toast: { type: 'info', content: ack } };
+    const callbackCard = decision.decision === 'accepted' ? decision.callback_card : undefined;
+    return { toast: { type: 'info', content: ack }, ...(callbackCard ? { card: { type: 'raw', data: callbackCard } } : {}) };
   }
   async function admitOrRetry(inbound: SessionInbound, sink: SessionSink): Promise<SessionAdmit> {
     let decision: SessionAdmit;
@@ -351,11 +473,12 @@ function buildFeishu(spec: FeishuSpec, store: SessionCursorStore, key: string): 
     const sender = record(record(data.sender)?.sender_id);
     const senderId = typeof sender?.open_id === 'string' ? sender.open_id :
       typeof sender?.user_id === 'string' ? sender.user_id : '0';
+    const senderUnionId = typeof sender?.union_id === 'string' && safeId(sender.union_id) ? sender.union_id : undefined;
     const chatId = typeof message.chat_id === 'string' ? message.chat_id : '';
     const topic = typeof message.thread_id === 'string' && message.thread_id.length > 0 ? message.thread_id : '0';
     const kind = message.chat_type === 'p2p' ? 'private' as const :
       message.chat_type === 'group' ? 'group' as const : undefined;
-    return { ...account, chat_id: chatId, sender_id: senderId, topic_id: topic,
+    return { ...account, chat_id: chatId, sender_id: senderId, ...(senderUnionId ? { sender_union_id: senderUnionId } : {}), topic_id: topic,
       ...(kind ? { chat_kind: kind } : {}) };
   }
   function eventOf(eventKey: string, platformId: string, identity: SessionIdentity,
@@ -444,8 +567,11 @@ function buildFeishu(spec: FeishuSpec, store: SessionCursorStore, key: string): 
     const live = bindSignal(signal);
     try {
       if (message.type === 'callback_ack') return failed('unsupported', 'feishu_callback_inline_only');
-      if (message.type === 'edit_text' && message.buttons && message.buttons.length > 0) {
-        return failed('unsupported', 'feishu_edit_card_unsupported');
+      if (message.type === 'retract') {
+        if (!message.message_id || !safeId(message.message_id)) return failed('bad_format', 'feishu_message_id');
+        const deleted = await connection.send({ op: 'delete_message', message_id: message.message_id }, live);
+        if (deleted.ok || deleted.code === 230001 || deleted.code === 230011) return accepted([message.message_id]);
+        return fromResponse(deleted);
       }
       if (message.type !== 'edit_text' && message.target.topic_id && message.target.topic_id !== '0' &&
           (!message.target.reply_context || !safeId(message.target.reply_context))) {
@@ -453,7 +579,7 @@ function buildFeishu(spec: FeishuSpec, store: SessionCursorStore, key: string): 
       }
       if (message.type === 'text' || message.type === 'edit_text') {
         return sendText(message.target, message.text, message.buttons,
-          message.type === 'edit_text' ? message.message_id : undefined, live);
+          message.type === 'edit_text' ? message.message_id : undefined, live, message.images, message.card);
       }
       if (message.type === 'text_parts') {
         const ids: string[] = [];
@@ -474,16 +600,51 @@ function buildFeishu(spec: FeishuSpec, store: SessionCursorStore, key: string): 
     return target.topic_id && target.topic_id !== '0' ?
       { op: 'reply_message', message_id: target.reply_context } : { op: 'create_message', chat_id: target.chat_id };
   }
+  async function uploadImages(
+    images: readonly SessionMedia[] | undefined,
+    signal: AbortSignal,
+  ): Promise<{ ok: true; keys: string[] } | { ok: false; receipt: SessionReceipt }> {
+    const keys: string[] = [];
+    for (const image of images ?? []) {
+      if (image.kind !== 'image' || !IMAGE_MIME.has(mimeBase(image.mime))) {
+        return { ok: false, receipt: failed('bad_format', 'feishu_image_type') };
+      }
+      if (image.bytes.byteLength === 0) return { ok: false, receipt: failed('bad_format', 'feishu_empty_media') };
+      if (image.bytes.byteLength > FEISHU_IMAGE_BYTES) return { ok: false, receipt: failed('too_long', 'feishu_image_too_large') };
+      const uploaded = await connection.send({ op: 'upload_image', mime: image.mime, bytes: image.bytes,
+        file_name: image.filename }, signal);
+      if (!uploaded.ok || !uploaded.key) return { ok: false, receipt: fromResponse(uploaded) };
+      keys.push(uploaded.key);
+    }
+    return { ok: true, keys };
+  }
   async function sendText(target: SessionTarget, text: string, buttons: readonly SessionButton[] | undefined,
-    editId: string | undefined, signal: AbortSignal): Promise<SessionReceipt> {
+    editId: string | undefined, signal: AbortSignal, images?: readonly SessionMedia[],
+    card?: SessionCardOptions): Promise<SessionReceipt> {
     if (text.length === 0) return failed('bad_format', 'session_empty_text');
-    if (buttons && buttons.length > 0) {
-      if (buttons.some((button) => button.data.length === 0 || button.label.length === 0)) {
+    const hasCard = Boolean((buttons && buttons.length > 0) || card || (editId && buttons !== undefined));
+    if (hasCard) {
+      if (buttons && buttons.some((button) => !validCardButton(button))) {
         return failed('bad_format', 'feishu_button');
       }
-      const content = cardBody(text, buttons, target.topic_id === '0' ? undefined : target.topic_id);
+      const uploaded = await uploadImages(images, signal);
+      if (!uploaded.ok) return uploaded.receipt;
+      const inferredChatKind: SessionChatKind | undefined = /^(?:ou|on)_/u.test(target.chat_id) ? 'private' : undefined;
+      const content = cardBody(text, buttons, target.topic_id === '0' ? undefined : target.topic_id, uploaded.keys, card, inferredChatKind);
       if (utf8Size(content) > FEISHU_CARD_UTF8_BYTES) return failed('too_long', 'feishu_card_too_long');
+      if (editId) {
+        return fromResponse(await connection.send({ op: 'patch_message', message_id: editId, content }, signal));
+      }
       return fromResponse(await connection.send({ ...destination(target), msg_type: 'interactive', content }, signal));
+    }
+    if (images && images.length > 0) {
+      const uploaded = await uploadImages(images, signal);
+      if (!uploaded.ok) return uploaded.receipt;
+      const content = feishuPostContent(text, uploaded.keys);
+      if (utf8Size(content) > FEISHU_CARD_UTF8_BYTES) return failed('too_long', 'feishu_text_too_long');
+      const request: FeishuRequest = editId ? { op: 'update_message', message_id: editId, msg_type: 'post', content } :
+        { ...destination(target), msg_type: 'post', content };
+      return fromResponse(await connection.send(request, signal));
     }
     const content = feishuTextContent(text);
     if (utf8Size(content) > FEISHU_TEXT_UTF8_BYTES) return failed('too_long', 'feishu_text_too_long');
@@ -514,11 +675,18 @@ function buildFeishu(spec: FeishuSpec, store: SessionCursorStore, key: string): 
         msg_type: 'media', content: JSON.stringify({ file_key: uploaded.key }) }, signal));
     }
     if (media.kind === 'image') {
+      if (message.buttons && message.buttons.length > 0) {
+        return sendText(message.target, message.caption?.trim() || ' ', message.buttons, undefined, signal, [media]);
+      }
       if (!IMAGE_MIME.has(mimeBase(media.mime))) return failed('bad_format', 'feishu_image_type');
       if (media.bytes.byteLength > FEISHU_IMAGE_BYTES) return failed('too_long', 'feishu_image_too_large');
       const uploaded = await connection.send({ op: 'upload_image', mime: media.mime, bytes: media.bytes,
         file_name: media.filename }, signal);
       if (!uploaded.ok || !uploaded.key) return fromResponse(uploaded);
+      if (message.caption && message.caption.trim().length > 0) {
+        const content = feishuPostContent(message.caption, [uploaded.key]);
+        return fromResponse(await connection.send({ ...destination(message.target), msg_type: 'post', content }, signal));
+      }
       const sent = await connection.send({ ...destination(message.target),
         msg_type: 'image', content: JSON.stringify({ image_key: uploaded.key }) }, signal);
       return fromResponse(sent);

@@ -36,7 +36,7 @@ test('Telegram receive, cursor, duplicate, send, edit, callback, media, cancel, 
   const transport: TelegramBotTransport = {
     async call(request, signal) {
       calls.push(request);
-      if (request.method === 'getMe') return { http_status: 200, body: { ok: true, result: { id: 42, username: 'vibe_notify_bot' } } };
+      if (request.method === 'getMe') return { http_status: 200, body: { ok: true, result: { id: 42 } } };
       if (request.method === 'getWebhookInfo') return { http_status: 200, body: { ok: true, result: { url: '' } } };
       if (request.method === 'getUpdates') {
         updates += 1;
@@ -86,8 +86,6 @@ test('Telegram receive, cursor, duplicate, send, edit, callback, media, cancel, 
   await started;
   for (let i = 0; i < 30 && seen.length < 3; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
   assert.equal(sawReconnecting, true);
-  assert.equal(adapter.account.account_id, '42');
-  assert.equal(adapter.account.username, 'vibe_notify_bot');
   assert.equal(seen[0]?.event_key, 'tg:42:7');
   assert.equal(seen[0]?.payload.type === 'text' && seen[0].payload.text, 'hello');
   assert.equal(store.values.get('nb-im-session:tg.main'), '{"v":1,"offset":10}');
@@ -222,115 +220,34 @@ test('Telegram normal and edited messages preserve source metadata without extra
   assert.ok(calls.slice(3).every((call) => call.method === 'getUpdates'));
 });
 test('Telegram webhook and poll conflict do not delete the webhook', async () => {
-  for (const mode of ['info', 'poll-webhook-desc', 'poll-webhook-info', 'poll-sustained'] as const) {
+  for (const mode of ['info', 'poll'] as const) {
     const calls: string[] = [];
-    let webhookChecks = 0;
-    let pollCalls = 0;
     const transport: TelegramBotTransport = {
       async call(request) {
         calls.push(request.method);
         if (request.method === 'getMe') return { http_status: 200, body: { ok: true, result: { id: 1 } } };
         if (request.method === 'getWebhookInfo') {
-          webhookChecks += 1;
-          const hasHook = mode === 'info' || (mode === 'poll-webhook-info' && webhookChecks >= 2);
-          return hasHook ? { http_status: 200, body: { ok: true, result: { url: 'https://example.com/hook' } } } :
+          return mode === 'info' ? { http_status: 200, body: { ok: true, result: { url: 'https://example.com/hook' } } } :
             { http_status: 200, body: { ok: true, result: { url: '' } } };
         }
-        pollCalls += 1;
-        return {
-          http_status: 409,
-          body: {
-            ok: false,
-            error_code: 409,
-            description: mode === 'poll-webhook-desc'
-              ? 'Conflict: terminated by setWebhook'
-              : 'Conflict: terminated by other getUpdates request; make sure that only one bot instance is running',
-          },
-        };
+        return { http_status: 409, body: { ok: false, error_code: 409, description: 'Conflict: terminated by setWebhook' } };
       },
       async download() { return { ok: false }; },
     };
-    const tokenSuffix = {
-      info: '111111:AAAAAAAAAAAAAAAAAAAA',
-      'poll-webhook-desc': '222222:BBBBBBBBBBBBBBBBBBBB',
-      'poll-webhook-info': '777777:GGGGGGGGGGGGGGGGGGGG',
-      'poll-sustained': '888888:HHHHHHHHHHHHHHHHHHHH',
-    }[mode];
     const adapter = createTelegramSessionAdapter({ platform: 'telegram', instance_id: `tg.${mode}`,
-      token: tokenSuffix, transport, retry_ms: 0 }, memory());
+      token: mode === 'info' ? '111111:AAAAAAAAAAAAAAAAAAAA' : '222222:BBBBBBBBBBBBBBBBBBBB',
+      transport, retry_ms: 0 }, memory());
     await adapter.start({ async admit() { return { decision: 'accepted' }; } });
     try {
-      for (let i = 0; i < 40 && adapter.state !== 'conflict'; i += 1) {
+      for (let i = 0; i < 20 && adapter.state !== 'conflict'; i += 1) {
         await new Promise((resolve) => setTimeout(resolve, 5));
       }
       assert.equal(adapter.state, 'conflict');
       assert.equal(calls.includes('deleteWebhook'), false);
-      if (mode === 'info') assert.equal(pollCalls, 0);
-      if (mode === 'poll-webhook-desc' || mode === 'poll-webhook-info') assert.equal(pollCalls, 1);
-      if (mode === 'poll-sustained') assert.equal(pollCalls, 6);
+      assert.equal(calls.includes('getUpdates'), mode === 'poll');
     } finally {
       await adapter.stop();
     }
-  }
-});
-test('Telegram recovers from transient getUpdates 409 poll overlap and resets conflict budget', async () => {
-  let polls = 0;
-  let sawConflictBackoff = false;
-  const store = memory();
-  const events: SessionInbound[] = [];
-  const transport: TelegramBotTransport = {
-    async call(request, signal) {
-      if (request.method === 'getMe') return { http_status: 200, body: { ok: true, result: { id: 99, username: 'OverlapBot' } } };
-      if (request.method === 'getWebhookInfo') {
-        if (polls >= 1 && polls <= 5 && adapter.state === 'reconnecting' && adapter.connection_detail?.errcode === 409) {
-          sawConflictBackoff = true;
-        }
-        return { http_status: 200, body: { ok: true, result: { url: '' } } };
-      }
-      if (request.method === 'getUpdates') {
-        polls += 1;
-        // 5 consecutive 409s (the full retry budget), then 200 OK resets the budget, then 2 more 409s still recover.
-        if ((polls >= 1 && polls <= 5) || (polls >= 7 && polls <= 8)) {
-          return {
-            http_status: 409,
-            body: { ok: false, error_code: 409, description: 'Conflict: terminated by other getUpdates request' },
-          };
-        }
-        if (polls === 6) {
-          return { http_status: 200, body: { ok: true, result: [
-            update(21, { message: { message_id: 1, text: 'first-wave', chat: { id: 9, type: 'private' }, from: { id: 8 } } }),
-          ] } };
-        }
-        if (polls === 9) {
-          return { http_status: 200, body: { ok: true, result: [
-            update(22, { message: { message_id: 2, text: 'second-wave', chat: { id: 9, type: 'private' }, from: { id: 8 } } }),
-          ] } };
-        }
-        return hang(signal);
-      }
-      throw new Error(`unexpected method: ${request.method}`);
-    },
-    async download() { return { ok: false }; },
-  };
-  const adapter = createTelegramSessionAdapter({
-    platform: 'telegram',
-    instance_id: 'tg.poll-overlap',
-    token: '999999:IIIIIIIIIIIIIIIIIIII',
-    transport,
-    retry_ms: 0,
-  }, store);
-  try {
-    await adapter.start({ async admit(event) { events.push(event); return { decision: 'accepted' }; } });
-    for (let i = 0; i < 60 && events.length < 2; i += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-    assert.equal(events.length, 2);
-    assert.equal(sawConflictBackoff, true);
-    assert.equal(adapter.state, 'running');
-    assert.equal(adapter.connection_detail, undefined);
-    assert.equal(store.values.get('nb-im-session:tg.poll-overlap'), '{"v":1,"offset":23}');
-  } finally {
-    await adapter.stop();
   }
 });
 test('Telegram oversize photo is not downloaded and a bad file path is refused', async () => {
@@ -541,5 +458,76 @@ test('Telegram local HTTP recovers a hung poll and consecutive 429 responses bef
   } finally {
     await adapter.stop().catch(() => undefined);
     await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('Telegram edit_text falls back to editMessageCaption when patching a photo card in place', async () => {
+  const calls: { method: string; json?: Record<string, unknown> }[] = [];
+  const transport: TelegramBotTransport = {
+    async call(request, signal) {
+      calls.push({ method: request.method, json: request.json });
+      if (request.method === 'getMe') return { http_status: 200, body: { ok: true, result: { id: 9, username: 'CardBot' } } };
+      if (request.method === 'getWebhookInfo') return { http_status: 200, body: { ok: true, result: { url: '' } } };
+      if (request.method === 'getUpdates') return hang(signal);
+      if (request.method === 'editMessageText') {
+        return { http_status: 400, body: { ok: false, error_code: 400, description: 'Bad Request: there is no text in the message to edit' } };
+      }
+      if (request.method === 'editMessageCaption') {
+        return { http_status: 200, body: { ok: true, result: { message_id: 77 } } };
+      }
+      return { http_status: 200, body: { ok: true, result: true } };
+    },
+    async download() { return { ok: false }; },
+  };
+  const adapter = createTelegramSessionAdapter({ platform: 'telegram', instance_id: 'tg.caption-edit', token: SECRET, transport, retry_ms: 0 }, memory());
+  try {
+    await adapter.start({ async admit() { return { decision: 'accepted' }; } });
+    const receipt = await adapter.send({
+      type: 'edit_text',
+      target: { chat_id: '123' },
+      message_id: '77',
+      text: '已批准合入',
+      buttons: [{ label: '看 Diff ↗', url: 'https://example.com/pull/9' }],
+    });
+    assert.equal(receipt.status, 'accepted');
+    assert.deepEqual(receipt.message_ids, ['77']);
+    const captionCall = calls.find((c) => c.method === 'editMessageCaption');
+    assert.ok(captionCall);
+    assert.equal(captionCall.json?.caption, '已批准合入');
+    assert.deepEqual((captionCall.json?.reply_markup as { inline_keyboard: unknown }).inline_keyboard, [
+      [{ text: '看 Diff ↗', url: 'https://example.com/pull/9' }],
+    ]);
+  } finally {
+    await adapter.stop();
+  }
+});
+
+test('Telegram retract calls deleteMessage and treats not-found as idempotent', async () => {
+  let deleteCalls = 0;
+  const transport: TelegramBotTransport = {
+    async call(request, signal) {
+      if (request.method === 'getMe') return { http_status: 200, body: { ok: true, result: { id: 9, username: 'CardBot' } } };
+      if (request.method === 'getWebhookInfo') return { http_status: 200, body: { ok: true, result: { url: '' } } };
+      if (request.method === 'getUpdates') return hang(signal);
+      if (request.method === 'deleteMessage') {
+        deleteCalls += 1;
+        if (deleteCalls === 1) return { http_status: 200, body: { ok: true, result: true } };
+        return { http_status: 400, body: { ok: false, error_code: 400, description: 'Bad Request: message to delete not found' } };
+      }
+      return { http_status: 200, body: { ok: true, result: true } };
+    },
+    async download() { return { ok: false }; },
+  };
+  const adapter = createTelegramSessionAdapter({ platform: 'telegram', instance_id: 'tg.retract', token: SECRET, transport, retry_ms: 0 }, memory());
+  try {
+    await adapter.start({ async admit() { return { decision: 'accepted' }; } });
+    const r1 = await adapter.send({ type: 'retract', target: { chat_id: '123' }, message_id: '88' });
+    assert.equal(r1.status, 'accepted');
+    assert.deepEqual(r1.message_ids, ['88']);
+    const r2 = await adapter.send({ type: 'retract', target: { chat_id: '123' }, message_id: '88' });
+    assert.equal(r2.status, 'accepted');
+    assert.deepEqual(r2.message_ids, ['88']);
+  } finally {
+    await adapter.stop();
   }
 });

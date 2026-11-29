@@ -10,7 +10,6 @@ import { sessionFingerprint, shareSession } from './registry.ts';
 import { createTelegramBotTransport } from './telegram-http.ts';
 
 const TOKEN = /^[0-9]{1,20}:[A-Za-z0-9_-]{20,128}$/u;
-const POLL_CONFLICT_RETRIES = 5;
 const VOICE_MIME = ['audio/ogg', 'audio/opus', 'audio/mpeg', 'audio/mp4', 'audio/x-m4a', 'audio/m4a'] as const;
 const IMAGE_MIME = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif']);
 const LIMITS: SessionLimits = {
@@ -121,11 +120,17 @@ function buttonMarkup(buttons: readonly SessionButton[] | undefined):
     if (button.label.length < 1 || button.label.length > 64) {
       return { ok: false, receipt: failed('bad_format', 'telegram_button_label') };
     }
-    const size = new TextEncoder().encode(button.data).byteLength;
-    if (size < 1 || size > TELEGRAM_CALLBACK_DATA_BYTES) {
-      return { ok: false, receipt: failed(size > TELEGRAM_CALLBACK_DATA_BYTES ? 'too_long' : 'bad_format', 'telegram_callback_data') };
+    if (typeof button.data === 'string' && button.data.length > 0) {
+      const size = new TextEncoder().encode(button.data).byteLength;
+      if (size > TELEGRAM_CALLBACK_DATA_BYTES) {
+        return { ok: false, receipt: failed('too_long', 'telegram_callback_data') };
+      }
+      row.push({ text: button.label, callback_data: button.data });
+    } else if (typeof button.url === 'string' && /^https?:\/\/\S+$/iu.test(button.url)) {
+      row.push({ text: button.label, url: button.url });
+    } else {
+      return { ok: false, receipt: failed('bad_format', 'telegram_callback_data') };
     }
-    row.push({ text: button.label, callback_data: button.data });
   }
   return { ok: true, markup: { inline_keyboard: [row] } };
 }
@@ -151,9 +156,7 @@ function buildTelegram(spec: TelegramSpec, store: SessionCursorStore, key: strin
   const adapter = {
     platform: 'telegram' as const,
     instance_id: spec.instance_id,
-    get account(): SessionAccount {
-      return { platform: 'telegram', account_id: accountId, ...(selfUsername ? { username: selfUsername } : {}) };
-    },
+    get account(): SessionAccount { return { platform: 'telegram', account_id: accountId }; },
     limits: LIMITS,
     get state() { return run.state; },
     get connection_detail() { return run.detail; },
@@ -165,16 +168,6 @@ function buildTelegram(spec: TelegramSpec, store: SessionCursorStore, key: strin
 
   async function call(request: TelegramCall, signal: AbortSignal) {
     return readCall(await transport.call(request, signal));
-  }
-  async function probeWebhookState(signal: AbortSignal): Promise<'conflict' | 'auth_expired' | 'none'> {
-    const info = await call({ method: 'getWebhookInfo' }, signal).catch(() => undefined);
-    if (!info || signal.aborted) return 'none';
-    if (!info.ok) {
-      if (info.status === 401) return 'auth_expired';
-      return info.status === 409 || webhookConflict(info.description) ? 'conflict' : 'none';
-    }
-    const hookUrl = record(info.result)?.url;
-    return typeof hookUrl === 'string' && hookUrl.length > 0 ? 'conflict' : 'none';
   }
   async function poll(signal: AbortSignal, sink: SessionSink): Promise<void> {
     if (signal.aborted) return;
@@ -215,7 +208,6 @@ function buildTelegram(spec: TelegramSpec, store: SessionCursorStore, key: strin
     const url = record(hook.result)?.url;
     if (typeof url === 'string' && url.length > 0) { run.state = 'conflict'; return; }
     let offset = await loadOffset(store, scope);
-    let pollConflicts = 0;
     run.state = 'running';
     while (!signal.aborted) {
       let page: TelegramSuccess | TelegramFailure;
@@ -231,20 +223,11 @@ function buildTelegram(spec: TelegramSpec, store: SessionCursorStore, key: strin
       }
       if (signal.aborted) return;
       if (!page.ok) {
+        if (page.status === 409) { run.state = 'conflict'; return; }
         if (page.status === 401) { run.state = 'auth_expired'; return; }
-        if (page.status === 409) {
-          if (webhookConflict(page.description)) { run.state = 'conflict'; return; }
-          const hookState = await probeWebhookState(signal);
-          if (signal.aborted) return;
-          if (hookState !== 'none') { run.state = hookState; return; }
-          if (++pollConflicts > POLL_CONFLICT_RETRIES) { run.state = 'conflict'; return; }
-          await run.reconnect({ code: 'api_error', errcode: 409 }, signal);
-          continue;
-        }
         await run.reconnect({ code: 'api_error', errcode: page.status }, signal);
         continue;
       }
-      pollConflicts = 0;
       if (run.state !== 'running') run.state = 'running';
       const list = Array.isArray(page.result) ? page.result : [];
       let paused = false;
@@ -393,6 +376,18 @@ function buildTelegram(spec: TelegramSpec, store: SessionCursorStore, key: strin
         } }, live);
         return answered.ok ? accepted([]) : mapFailure(answered);
       }
+      if (message.type === 'retract') {
+        if (!message.message_id) return failed('bad_format', 'telegram_message_id');
+        const deleted = await call({
+          method: 'deleteMessage',
+          json: { chat_id: message.target.chat_id, message_id: message.message_id },
+        }, live);
+        if (deleted.ok) return accepted([message.message_id]);
+        if (typeof deleted.description === 'string' && /message to delete not found/iu.test(deleted.description)) {
+          return accepted([message.message_id]);
+        }
+        return mapFailure(deleted);
+      }
       if (message.type === 'text' || message.type === 'edit_text') {
         if (message.text.length === 0) return failed('bad_format', 'session_empty_text');
         if (message.text.length > TELEGRAM_TEXT_CHARACTERS) return failed('too_long', 'telegram_text_too_long');
@@ -402,7 +397,20 @@ function buildTelegram(spec: TelegramSpec, store: SessionCursorStore, key: strin
           text: message.text, ...(markup.markup ? { reply_markup: markup.markup } : {}) };
         const method = message.type === 'edit_text' ? 'editMessageText' : 'sendMessage';
         const edited = message.type === 'edit_text' ? { ...json, message_id: message.message_id } : json;
-        const sent = await call({ method, json: edited }, live);
+        let sent = await call({ method, json: edited }, live);
+        if (!sent.ok && message.type === 'edit_text' && typeof sent.description === 'string' && /there is no text in the message/iu.test(sent.description)) {
+          const caption = message.text.slice(0, TELEGRAM_CAPTION_CHARACTERS);
+          sent = await call({
+            method: 'editMessageCaption',
+            json: {
+              chat_id: message.target.chat_id,
+              ...topicField(message.target.topic_id),
+              message_id: message.message_id,
+              caption,
+              ...(markup.markup ? { reply_markup: markup.markup } : {}),
+            },
+          }, live);
+        }
         if (!sent.ok) return mapFailure(sent);
         const id = textId(record(sent.result)?.message_id);
         return accepted(id ? [id] : []);
@@ -427,18 +435,20 @@ function buildTelegram(spec: TelegramSpec, store: SessionCursorStore, key: strin
         }
         return accepted(ids);
       }
-      return sendMedia(message.media, message.caption, message.target.chat_id, message.target.topic_id, live);
+      return sendMedia(message.media, message.caption, message.target.chat_id, message.target.topic_id, live, message.buttons);
     } catch (error) {
       if (live.aborted || isAbort(error)) return unknownReceipt('cancelled_after_dispatch');
       return unknownReceipt('telegram_transport_unknown');
     }
   }
   async function sendMedia(media: SessionMedia, caption: string | undefined, chatId: string,
-    topic: string | undefined, signal: AbortSignal): Promise<SessionReceipt> {
+    topic: string | undefined, signal: AbortSignal, buttons?: readonly SessionButton[]): Promise<SessionReceipt> {
     if (media.kind === 'audio' || media.kind === 'video') return failed('unsupported', 'telegram_unsupported_media_kind');
     if (caption !== undefined && caption.length > TELEGRAM_CAPTION_CHARACTERS) {
       return failed('too_long', 'telegram_caption');
     }
+    const markup = buttonMarkup(buttons);
+    if (!markup.ok) return markup.receipt;
     if (media.bytes.byteLength === 0) return failed('bad_format', 'telegram_empty_media');
     let method = '';
     let field = '';
@@ -456,7 +466,8 @@ function buildTelegram(spec: TelegramSpec, store: SessionCursorStore, key: strin
     }
     if (media.bytes.byteLength > limit) return failed('too_long', `telegram_${media.kind}_too_large`);
     const sent = await call({ method, json: { chat_id: chatId, ...topicField(topic),
-      ...(caption === undefined ? {} : { caption }) },
+      ...(caption === undefined ? {} : { caption }),
+      ...(markup.markup ? { reply_markup: markup.markup } : {}) },
     file: { field, filename: media.filename || field, mime: media.mime, bytes: media.bytes } }, signal);
     if (!sent.ok) return mapFailure(sent);
     const id = textId(record(sent.result)?.message_id);

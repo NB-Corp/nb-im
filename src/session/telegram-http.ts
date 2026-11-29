@@ -1,4 +1,3 @@
-import { randomBytes } from 'node:crypto';
 import { resolve4 } from 'node:dns/promises';
 import { request } from 'node:https';
 import { publicAddress } from '../http-transport.ts';
@@ -73,23 +72,29 @@ function getPinned(ip: string, path: string, signal: AbortSignal): Promise<{ htt
     req.end();
   });
 }
-function encodeForm(json: Record<string, unknown> | undefined, file: TelegramCall['file']): { body: Buffer; headers: Record<string, string> } {
+async function encodeForm(
+  json: Record<string, unknown> | undefined,
+  file: TelegramCall['file'],
+): Promise<{ body: Buffer; headers: Record<string, string> }> {
   if (!file) {
     const payload = JSON.stringify(json ?? {});
     return { body: Buffer.from(payload), headers: { 'content-type': 'application/json' } };
   }
-  const boundary = `nbim${randomBytes(12).toString('hex')}`;
-  const chunks: Buffer[] = [];
+  const form = new FormData();
   for (const [name, value] of Object.entries(json ?? {})) {
     if (value === undefined) continue;
-    const text = typeof value === 'string' ? value : JSON.stringify(value);
-    chunks.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${text}\r\n`));
+    form.append(name, typeof value === 'string' ? value : JSON.stringify(value));
   }
   const filename = file.filename.replace(/["\r\n]/gu, '_').slice(0, 180) || 'file';
-  chunks.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${file.field}"; filename="${filename}"\r\nContent-Type: ${file.mime}\r\n\r\n`));
-  chunks.push(Buffer.from(file.bytes));
-  chunks.push(Buffer.from(`\r\n--${boundary}--\r\n`));
-  return { body: Buffer.concat(chunks), headers: { 'content-type': `multipart/form-data; boundary=${boundary}` } };
+  const copy = new Uint8Array(file.bytes.byteLength);
+  copy.set(file.bytes);
+  form.append(file.field, new Blob([copy], { type: file.mime }), filename);
+  const encoded = new Response(form);
+  const contentType = encoded.headers.get('content-type') ?? 'multipart/form-data';
+  return {
+    body: Buffer.from(await encoded.arrayBuffer()),
+    headers: { 'content-type': contentType },
+  };
 }
 function safeFilePath(filePath: string): boolean {
   return filePath.length > 0 && filePath.length <= 512 && !filePath.includes('..') &&
@@ -101,7 +106,7 @@ export function createTelegramBotTransport(token: string): TelegramBotTransport 
   return {
     async call(call, signal) {
       const ip = await pinnedAddress();
-      const form = encodeForm(call.json, call.file);
+      const form = await encodeForm(call.json, call.file);
       const timeout = call.method === 'getUpdates' ? 35_000 : 15_000;
       const response = await postPinned(ip, `/bot${token}/${call.method}`, form.body, form.headers, timeout, signal);
       let body: unknown = {};

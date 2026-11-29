@@ -12,7 +12,7 @@ function memory(): SessionCursorStore & { values: Map<string, string> } {
   const values = new Map<string, string>();
   return { values, async load(scope) { return values.get(scope); }, async save(scope, cursor) { values.set(scope, cursor); } };
 }
-function connection(script: (request: FeishuRequest) => { ok: boolean; message_id?: string; key?: string; bytes?: Uint8Array; too_large?: boolean }):
+function connection(script: (request: FeishuRequest) => { ok: boolean; message_id?: string; key?: string; bytes?: Uint8Array; too_large?: boolean; code?: number }):
   FeishuConnection & { handlers?: FeishuHandlers; sent: FeishuRequest[]; opens: number } {
   const sent: FeishuRequest[] = [];
   const api = {
@@ -92,9 +92,10 @@ test('Feishu receive, dedupe, sticker drop, card, send, edit, media and reconnec
   const edited = await adapter.send({ type: 'edit_text', target: { chat_id: 'oc_chat' }, message_id: 'om_1', text: 'next' });
   assert.equal(edited.status, 'accepted');
   assert.equal(link.sent.some((item) => item.op === 'update_message'), true);
-  const blocked = await adapter.send({ type: 'edit_text', target: { chat_id: 'oc_chat' }, message_id: 'om_1',
+  const patched = await adapter.send({ type: 'edit_text', target: { chat_id: 'oc_chat' }, message_id: 'om_1',
     text: 'next', buttons: [{ data: 'yes', label: 'Yes' }] });
-  assert.equal(blocked.diagnostic_code, 'feishu_edit_card_unsupported');
+  assert.equal(patched.status, 'accepted');
+  assert.equal(link.sent.some((item) => item.op === 'patch_message' && item.message_id === 'om_1' && item.content?.includes('"k":"yes"')), true);
   const ack = await adapter.send({ type: 'callback_ack', callback_id: 'c1', text: 'no' });
   assert.equal(ack.diagnostic_code, 'feishu_callback_inline_only');
   const image = await adapter.send({ type: 'media', target: { chat_id: 'oc_chat' },
@@ -291,6 +292,10 @@ test('Feishu SDK emits reply endpoint and thread flag, while ordinary sends keep
     assert.deepEqual(requests[0]?.data, { msg_type: 'text', content: '{"text":"reply"}', reply_in_thread: true });
     assert.ok(requests[1]?.url?.endsWith('/im/v1/messages'));
     assert.deepEqual(requests[1]?.data, { receive_id: 'oc_main', msg_type: 'text', content: '{"text":"ordinary"}' });
+    assert.equal((await sdk.send({ op: 'patch_message', message_id: 'om_card_1', content: '{"schema":"2.0"}' }, new AbortController().signal)).ok, true);
+    assert.ok(requests[2]?.url?.endsWith('/im/v1/messages/om_card_1'));
+    assert.equal((requests[2] as { method?: string })?.method, 'PATCH');
+    assert.deepEqual(requests[2]?.data, { content: '{"schema":"2.0"}' });
   } finally {
     http.request = originalRequest;
     http.post = originalPost;
@@ -821,6 +826,249 @@ test('Feishu SDK keeps quiet healthy sockets open and automatically recovers hal
     for (const socket of sockets.clients) socket.terminate();
     await new Promise<void>((resolve) => sockets.close(() => resolve()));
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    http.request = originalRequest;
+    http.post = originalPost;
+  }
+});
+
+test('Feishu Card 2.0 embeds uploaded images (stack & ab_columns), supports header/url/styled buttons, patches cards in place, and returns callback_card', async () => {
+  let imgSeq = 0;
+  const link = connection((request) => {
+    if (request.op === 'upload_image') {
+      imgSeq += 1;
+      return { ok: true, key: `img_key_${imgSeq}` };
+    }
+    return { ok: true, message_id: request.message_id ?? 'om_card_sent' };
+  });
+  const events: SessionInbound[] = [];
+  const adapter = createFeishuSessionAdapter({
+    platform: 'feishu_app',
+    instance_id: 'fs.card20',
+    app_id: 'cli_card200000000001',
+    app_secret: SECRET,
+    connection: link,
+    retry_ms: 0,
+  }, memory());
+  const syncCard = { schema: '2.0', header: { title: { tag: 'plain_text', content: '已拍板' }, template: 'green' }, body: { elements: [{ tag: 'markdown', content: '✅ 已确认' }] } };
+  await adapter.start({
+    async admit(event) {
+      events.push(event);
+      return event.payload.type === 'callback'
+        ? { decision: 'accepted', callback_ack: '已选定', callback_card: syncCard }
+        : { decision: 'accepted' };
+    },
+  });
+  try {
+    // 1. Dual-column A/B card with 2 embedded images + styled callback & URL buttons.
+    const abSent = await adapter.send({
+      type: 'text',
+      target: { chat_id: 'oc_dev' },
+      text: '设置页导航栏样式对比，选一套直接合。',
+      card: { title: '#F-78 · 设置页导航栏样式对比', template: 'blue', layout: 'ab_columns', image_labels: ['方案 A · 极简', '方案 B · 胶囊'] },
+      images: [
+        { kind: 'image', filename: 'a.png', mime: 'image/png', bytes: Uint8Array.from([1, 2, 3]) },
+        { kind: 'image', filename: 'b.png', mime: 'image/png', bytes: Uint8Array.from([4, 5, 6]) },
+      ],
+      buttons: [
+        { label: '选方案 A', data: 'pr_pick:pr_1:A:hash12', style: 'primary' },
+        { label: '选方案 B', data: 'pr_pick:pr_1:B:hash12', style: 'default' },
+        { label: '先不动', data: 'item_drop:F-78:not_now', style: 'danger' },
+        { label: '看 Diff ↗', url: 'https://example.com/pull/1', style: 'default' },
+      ],
+    });
+    assert.equal(abSent.status, 'accepted');
+    const uploads = link.sent.filter((r) => r.op === 'upload_image');
+    assert.equal(uploads.length, 2);
+    const createReq = link.sent.find((r) => r.op === 'create_message')!;
+    assert.equal(createReq.msg_type, 'interactive');
+    const cardJson = JSON.parse(createReq.content!);
+    assert.equal(cardJson.schema, '2.0');
+    assert.equal(cardJson.header.title.content, '#F-78 · 设置页导航栏样式对比');
+    assert.equal(cardJson.header.template, 'blue');
+    assert.equal(cardJson.body.elements[0].tag, 'column_set');
+    assert.equal(cardJson.body.elements[0].columns.length, 2);
+    assert.equal(cardJson.body.elements[0].columns[0].elements[1].img_key, 'img_key_1');
+    assert.equal(cardJson.body.elements[0].columns[1].elements[1].img_key, 'img_key_2');
+    assert.equal(cardJson.body.elements[1].tag, 'markdown');
+    // 4 short buttons (<=10 chars each) sit in one horizontal column_set row instead of stacking vertically.
+    const btnRow = cardJson.body.elements[2];
+    assert.equal(btnRow.tag, 'column_set');
+    assert.equal(btnRow.flex_mode, 'none');
+    assert.equal(btnRow.columns.length, 4);
+    const btns = btnRow.columns.map((c: { elements: Array<Record<string, unknown>> }) => c.elements[0]!);
+    assert.equal(btns.length, 4);
+    assert.equal(btns[0].type, 'primary');
+    assert.equal(btns[0].width, 'fill');
+    assert.equal(btns[2].type, 'danger');
+    assert.deepEqual(btns[3].behaviors, [{ type: 'open_url', default_url: 'https://example.com/pull/1' }]);
+
+    // Long button labels (>10 chars) wrap cleanly to at most 2 buttons per horizontal row.
+    const longRowSent = await adapter.send({
+      type: 'text',
+      target: { chat_id: 'oc_dev' },
+      text: '长标签按钮换行测试',
+      buttons: [
+        { label: '方案 A · 改为 min-w-44 自适应', data: 'a', style: 'primary' },
+        { label: '方案 B · 仅窄触发器显式传宽', data: 'b', style: 'default' },
+        { label: '方案 C · 统一 200px 最小宽', data: 'c', style: 'default' },
+      ],
+    });
+    assert.equal(longRowSent.status, 'accepted');
+    const longCardJson = JSON.parse(link.sent.filter((r) => r.op === 'create_message').at(-1)!.content!);
+    const longBtnRows = longCardJson.body.elements.filter((el: { tag: string }) => el.tag === 'column_set');
+    assert.equal(longBtnRows.length, 2);
+    assert.equal(longBtnRows[0].columns.length, 2);
+    assert.equal(longBtnRows[1].columns.length, 1);
+
+    // 2. Patch card in place via edit_text -> patch_message, removing action buttons and keeping URL link.
+    const patched = await adapter.send({
+      type: 'edit_text',
+      target: { chat_id: 'oc_dev' },
+      message_id: 'om_card_sent',
+      text: '设置页导航栏样式对比\n\n✅ 张嘉承 已选：方案 A',
+      card: { title: '#F-78 · 已选方案 A', template: 'green' },
+      buttons: [{ label: '看 Diff ↗', url: 'https://example.com/pull/1', style: 'default' }],
+    });
+    assert.equal(patched.status, 'accepted');
+    const patchReq = link.sent.find((r) => r.op === 'patch_message')!;
+    assert.equal(patchReq.message_id, 'om_card_sent');
+    const patchedJson = JSON.parse(patchReq.content!);
+    assert.equal(patchedJson.header.template, 'green');
+    assert.equal(patchedJson.body.elements.filter((el: { tag: string }) => el.tag === 'button').length, 1);
+
+    // 3. Callback returns both toast and callback_card, and inbound event carries reply_to_message_id.
+    const resp = await link.handlers?.onCardAction({
+      event_id: 'ev_cb_1',
+      operator: { open_id: 'ou_zhang' },
+      action: { value: { k: 'pr_pick:pr_1:A:hash12' } },
+      context: { open_message_id: 'om_card_sent', open_chat_id: 'oc_dev' },
+    });
+    assert.deepEqual(resp, { toast: { type: 'info', content: '已选定' }, card: { type: 'raw', data: syncCard } });
+    assert.equal(events[0]?.reply_to_message_id, 'om_card_sent');
+    assert.equal(events[0]?.payload.type === 'callback' ? events[0].payload.message_id : '', 'om_card_sent');
+
+    // 4. Invalid button (neither data nor valid url) fails closed before any upload.
+    const beforeCalls = link.sent.length;
+    const badBtn = await adapter.send({
+      type: 'text',
+      target: { chat_id: 'oc_dev' },
+      text: 'bad',
+      buttons: [{ label: 'Broken', url: 'javascript:alert(1)' }],
+    });
+    assert.equal(badBtn.status, 'failed');
+    assert.equal(badBtn.diagnostic_code, 'feishu_button');
+    assert.equal(link.sent.length, beforeCalls);
+
+    // 5. Ordinary chat reply with text + images (no buttons, no card) sends ONE native msg_type='post' rich-text bubble preserving blank lines!
+    const postSent = await adapter.send({
+      type: 'text',
+      target: { chat_id: 'oc_dev' },
+      text: '截图里是复现现场，详见 [PR 改动](https://example.com/pull/9)。\n\n第二段说明。',
+      images: [{ kind: 'image', filename: 'shot.png', mime: 'image/png', bytes: Uint8Array.from([7, 8, 9]) }],
+    });
+    assert.equal(postSent.status, 'accepted');
+    const postReq = link.sent.filter((r) => r.op === 'create_message').at(-1)!;
+    assert.equal(postReq.msg_type, 'post');
+    const postJson = JSON.parse(postReq.content!);
+    assert.equal(postJson.zh_cn.content.length, 4);
+    assert.deepEqual(postJson.zh_cn.content[0][1], { tag: 'a', text: 'PR 改动', href: 'https://example.com/pull/9' });
+    assert.deepEqual(postJson.zh_cn.content[1], [{ tag: 'text', text: '' }]);
+    assert.deepEqual(postJson.zh_cn.content[2], [{ tag: 'text', text: '第二段说明。' }]);
+    assert.deepEqual(postJson.zh_cn.content[3], [{ tag: 'img', image_key: 'img_key_3' }]);
+
+    // 6. Media image with caption (no buttons) also combines into ONE msg_type='post' bubble.
+    const mediaCaptionSent = await adapter.send({
+      type: 'media',
+      target: { chat_id: 'oc_dev' },
+      caption: '这是单图说明',
+      media: { kind: 'image', filename: 'cap.png', mime: 'image/png', bytes: Uint8Array.from([10, 11, 12]) },
+    });
+    assert.equal(mediaCaptionSent.status, 'accepted');
+    const mediaPostReq = link.sent.filter((r) => r.op === 'create_message').at(-1)!;
+    assert.equal(mediaPostReq.msg_type, 'post');
+    assert.equal(JSON.parse(mediaPostReq.content!).zh_cn.content[1][0].image_key, 'img_key_4');
+  } finally {
+    await adapter.stop();
+  }
+});
+
+test('Feishu SDK auto-selects receive_id_type for open_id (ou_), union_id (on_), and chat_id (oc_)', async () => {
+  const http = lark.defaultHttpInstance;
+  const originalRequest = http.request;
+  const originalPost = http.post;
+  const seenParams: { receive_id?: string; receive_id_type?: string }[] = [];
+  http.post = (() => Promise.resolve({ code: 0, tenant_access_token: 'offline-token', expire: 7200 })) as typeof http.post;
+  http.request = ((config: { url?: string; params?: { receive_id_type?: string }; data?: { receive_id?: string } }) => {
+    if (String(config?.url ?? '').includes('/im/v1/messages')) {
+      seenParams.push({ receive_id: config.data?.receive_id, receive_id_type: config.params?.receive_id_type });
+    }
+    return Promise.resolve({ code: 0, data: { message_id: `om_${seenParams.length}` } });
+  }) as typeof http.request;
+  try {
+    const sdk = createFeishuSdkConnection({ appId: 'cli_receive_id_type', appSecret: 'offline-secret' });
+    await sdk.send({ op: 'create_message', chat_id: 'ou_alice_open', msg_type: 'text', content: '{"text":"hi"}' }, new AbortController().signal);
+    await sdk.send({ op: 'create_message', chat_id: 'on_bob_union', msg_type: 'text', content: '{"text":"hi"}' }, new AbortController().signal);
+    await sdk.send({ op: 'create_message', chat_id: 'oc_dev_group', msg_type: 'text', content: '{"text":"hi"}' }, new AbortController().signal);
+    assert.deepEqual(seenParams, [
+      { receive_id: 'ou_alice_open', receive_id_type: 'open_id' },
+      { receive_id: 'on_bob_union', receive_id_type: 'union_id' },
+      { receive_id: 'oc_dev_group', receive_id_type: 'chat_id' },
+    ]);
+  } finally {
+    http.request = originalRequest;
+    http.post = originalPost;
+  }
+});
+
+test('Feishu adapter and SDK support retract (delete_message) idempotently on 230001/230011', async () => {
+  let callIndex = 0;
+  const link = connection((req) => {
+    if (req.op !== 'delete_message') return { ok: true };
+    callIndex += 1;
+    if (callIndex === 1) return { ok: true, message_id: req.message_id };
+    if (callIndex === 2) return { ok: false, code: 230011 };
+    return { ok: false, code: 230001 };
+  });
+  const adapter = createFeishuSessionAdapter({
+    platform: 'feishu_app', instance_id: 'fs.retract', app_id: 'cli_retract000000001', app_secret: SECRET, connection: link, retry_ms: 0,
+  }, memory());
+  try {
+    await adapter.start({ async admit() { return { decision: 'accepted' }; } });
+    const r1 = await adapter.send({ type: 'retract', target: { chat_id: 'oc_dev', topic_id: 'omt_1' }, message_id: 'om_old_1' });
+    assert.equal(r1.status, 'accepted');
+    assert.deepEqual(r1.message_ids, ['om_old_1']);
+    const r2 = await adapter.send({ type: 'retract', target: { chat_id: 'oc_dev' }, message_id: 'om_old_2' });
+    assert.equal(r2.status, 'accepted');
+    assert.deepEqual(r2.message_ids, ['om_old_2']);
+    const r3 = await adapter.send({ type: 'retract', target: { chat_id: 'oc_dev' }, message_id: 'om_old_3' });
+    assert.equal(r3.status, 'accepted');
+    assert.deepEqual(r3.message_ids, ['om_old_3']);
+  } finally {
+    await adapter.stop();
+  }
+
+  const http = lark.defaultHttpInstance;
+  const originalRequest = http.request;
+  const originalPost = http.post;
+  const deletedUrls: string[] = [];
+  let sdkCalls = 0;
+  http.post = (() => Promise.resolve({ code: 0, tenant_access_token: 'offline-token', expire: 7200 })) as typeof http.post;
+  http.request = ((config: { url?: string; method?: string }) => {
+    deletedUrls.push(`${String(config.method ?? '').toUpperCase()} ${String(config.url ?? '')}`);
+    sdkCalls += 1;
+    if (sdkCalls === 1) return Promise.resolve({ code: 0 });
+    return Promise.reject({ response: { status: 400, data: { code: 230011 } } });
+  }) as typeof http.request;
+  try {
+    const sdk = createFeishuSdkConnection({ appId: 'cli_retract_sdk', appSecret: 'offline-secret' });
+    const d1 = await sdk.send({ op: 'delete_message', message_id: 'om_sdk_1' }, new AbortController().signal);
+    assert.equal(d1.ok, true);
+    assert.equal(d1.message_id, 'om_sdk_1');
+    const d2 = await sdk.send({ op: 'delete_message', message_id: 'om_sdk_2' }, new AbortController().signal);
+    assert.equal(d2.ok, true);
+    assert.equal(d2.code, 230011);
+    assert.ok(deletedUrls.every((u) => u.startsWith('DELETE ') && u.includes('/im/v1/messages/om_sdk_')));
+  } finally {
     http.request = originalRequest;
     http.post = originalPost;
   }

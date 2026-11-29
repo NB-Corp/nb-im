@@ -318,6 +318,7 @@ function buildWechat(spec: WechatSpec, store: SessionCursorStore, key: string): 
       return failed('unsupported', 'wechat_group_unsupported');
     }
     if (message.type === 'edit_text') return failed('unsupported', 'wechat_unsupported_edit');
+    if (message.type === 'retract') return failed('unsupported', 'wechat_unsupported_retract');
     if (message.type === 'callback_ack' || ('buttons' in message && message.buttons && message.buttons.length > 0)) {
       return failed('unsupported', 'wechat_unsupported_callback');
     }

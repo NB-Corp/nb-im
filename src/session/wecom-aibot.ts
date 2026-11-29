@@ -7,7 +7,7 @@ import { publicAddress } from '../http-transport.ts';
 import type { SessionAdapter, SessionCursorStore, SessionInbound, SessionInboundPart, SessionMedia, SessionMediaKind,
   SessionOutbound, SessionReceipt, SessionSpec, SessionTarget, WecomAibotDownload, WecomAibotLink,
   WecomAibotTransport } from './contract.ts';
-import { abortError, accepted, cursorScope, delay, failed, unknownReceipt, utf8Size,
+import { abortError, accepted, createRecentEventKeySet, cursorScope, delay, failed, unknownReceipt, utf8Size,
   WECOM_AIBOT_MARKDOWN_UTF8_BYTES } from './contract.ts';
 import { createSessionRun } from './loop.ts';
 import { sessionFingerprint, shareSession } from './registry.ts';
@@ -96,10 +96,11 @@ async function fetchPublic(raw: string, cap: number, signal: AbortSignal, redire
   }
   if (!ips.length || ips.some((ip) => !publicAddress(ip))) return { ok: false };
   const ip = ips.find((x) => isIP(x) === 4) ?? ips[0]!;
+  const family = isIP(ip) === 6 ? 6 : 4;
   return new Promise((resolve) => {
-    const req = https.request({ hostname: host, servername: isIP(host) ? undefined : host, port: url.port || 443,
+    const req = https.request({ hostname: host, servername: isIP(host) ? undefined : host, family, port: url.port || 443,
       path: url.pathname + url.search, method: 'GET', agent: false, signal, timeout: 20_000,
-      lookup: (_h, _o, callback) => callback(null, ip, isIP(ip) as 4 | 6) }, (res) => {
+      lookup: (_h, _o, callback) => callback(null, ip, family) }, (res) => {
       const status = res.statusCode ?? 0;
       if (status >= 300 && status < 400 && res.headers.location && redirects < 3) {
         res.resume();
@@ -187,7 +188,7 @@ export function createWecomAibotSessionAdapter(spec: WecomSpec, store: SessionCu
       voice_mime: ['audio/amr'] as const, image_bytes: LIMITS.image, file_bytes: LIMITS.file };
     let current: Live | undefined;
     let liveSignal: AbortSignal | undefined;
-    let recent: string[] = [];
+    const recent = createRecentEventKeySet();
     let chain: Promise<void> = Promise.resolve();
     const answered = new Map<string, number>();
 
@@ -295,7 +296,7 @@ export function createWecomAibotSessionAdapter(spec: WecomSpec, store: SessionCu
       const chat = group ? str(body.chatid) : sender;
       if (!msgid || !sender || !chat) return;
       const eventKey = `wecom_aibot:${spec.bot_id}:${msgid}`;
-      if (recent.includes(eventKey)) return;
+      if (recent.has(eventKey)) return;
       const payload = await payloadOf(body, signal);
       if (!payload || signal.aborted) return;
       const quoted = quoteText(body.quote);
@@ -315,8 +316,8 @@ export function createWecomAibotSessionAdapter(spec: WecomSpec, store: SessionCu
       while (!signal.aborted) {
         const admitted = await sink.admit(event).catch(() => ({ decision: 'defer' as const }));
         if (admitted.decision === 'accepted') {
-          recent = [...recent, eventKey].slice(-512);
-          await store.save(`${scope}:recent`, JSON.stringify(recent)).catch(() => undefined);
+          recent.add(eventKey);
+          await store.save(`${scope}:recent`, recent.toJSON()).catch(() => undefined);
           return;
         }
         await delay(spec.retry_ms ?? 1000, signal);
@@ -332,7 +333,7 @@ export function createWecomAibotSessionAdapter(spec: WecomSpec, store: SessionCu
       start: (sink) => run.start(async (signal) => {
         liveSignal = signal;
         const saved = await store.load(`${scope}:recent`).catch(() => undefined);
-        if (saved) { try { const v: unknown = JSON.parse(saved); if (Array.isArray(v)) recent = v.filter((s): s is string => typeof s === 'string').slice(-512); } catch { /* Not a cursor. */ } }
+        recent.load(saved);
         let authFailures = 0;
         while (!signal.aborted) {
           let link: WecomAibotLink;
@@ -437,6 +438,7 @@ export function createWecomAibotSessionAdapter(spec: WecomSpec, store: SessionCu
       if (signal?.aborted || liveSignal?.aborted) return failed('cancelled', 'cancelled');
       if (message.type === 'callback_ack') return accepted([]);
       if (message.type === 'edit_text') return failed('unsupported', 'wecom_aibot_edit_unsupported');
+      if (message.type === 'retract') return failed('unsupported', 'wecom_aibot_retract_unsupported');
       if (message.type === 'text' && message.buttons?.length) return failed('unsupported', 'wecom_aibot_buttons_unsupported');
       const live = current;
       if (!live || run.state !== 'running') return failed('configuration', 'wecom_aibot_not_connected');

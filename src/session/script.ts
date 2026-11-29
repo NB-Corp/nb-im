@@ -1,8 +1,8 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import type { Readable } from 'node:stream';
 import type { SessionAdapter, SessionCursorStore, SessionErrorKind, SessionInbound, SessionInboundPart,
   SessionMediaKind, SessionOutbound, SessionReceipt, SessionSpec } from './contract.ts';
-import { accepted, cursorScope, delay, failed, sessionReceipt, unknownReceipt } from './contract.ts';
+import { accepted, createRecentEventKeySet, cursorScope, delay, failed, sessionReceipt, unknownReceipt } from './contract.ts';
 import { createSessionRun } from './loop.ts';
 import { sessionFingerprint, shareSession } from './registry.ts';
 
@@ -52,16 +52,39 @@ export type ScriptSessionSpec = Extract<SessionSpec, { platform: 'script' }>;
 // a hard host kill is covered by the script's own stdin-EOF exit.
 const liveGroups = new Map<number, 'running' | 'terminating'>();
 let exitHooked = false;
-function signalGroup(pid: number | undefined, signal: NodeJS.Signals): void {
+function signalGroup(pid: number | undefined, signal: NodeJS.Signals, opts?: { sync?: boolean }): void {
   if (pid === undefined) return;
-  try { process.kill(GROUPS ? -pid : pid, signal); } catch { /* group already gone */ }
+  if (!GROUPS) {
+    // On Windows there is no POSIX SIGTERM process-group signal: graceful shutdown relies on
+    // stdin EOF (handled by end() closing stdin) followed by the KILL_GRACE_MS timer escalating
+    // to SIGKILL, which reaps the process tree asynchronously via taskkill without blocking the loop.
+    // Only the process.on('exit') host-exit hook uses spawnSync, where Node forbids async I/O.
+    if (opts?.sync) {
+      try { spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch { /* ignore */ }
+      try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+      return;
+    }
+    if (signal === 'SIGKILL') {
+      try {
+        const killer = execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, () => {
+          liveGroups.delete(pid);
+        });
+        killer.unref();
+      } catch {
+        try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+        liveGroups.delete(pid);
+      }
+    }
+    return;
+  }
+  try { process.kill(-pid, signal); } catch { /* group already gone */ }
 }
 function trackGroup(pid: number): void {
   liveGroups.set(pid, 'running');
   if (exitHooked) return;
   exitHooked = true;
   process.on('exit', () => {
-    for (const [group, phase] of liveGroups) signalGroup(group, phase === 'terminating' ? 'SIGKILL' : 'SIGTERM');
+    for (const [group, phase] of liveGroups) signalGroup(group, phase === 'terminating' ? 'SIGKILL' : 'SIGTERM', { sync: true });
   });
 }
 /** Splits a byte stream on `\n` without ever holding more than `max` bytes of one line. */
@@ -195,12 +218,8 @@ export function createScriptSessionAdapter(spec: ScriptSessionSpec, store: Sessi
       get state() { return run.state; }, get connection_detail() { return run.detail; },
       start: (sink) => run.start(async (signal) => {
         liveSignal = signal;
-        let recent: string[] = [];
-        try {
-          const saved = await store.load(`${scope}:recent`);
-          const parsed: unknown = saved ? JSON.parse(saved) : [];
-          if (Array.isArray(parsed)) recent = parsed.filter((s): s is string => typeof s === 'string').slice(-RECENT_CAP);
-        } catch { /* invalid dedup state starts fresh */ }
+        const recent = createRecentEventKeySet(RECENT_CAP);
+        recent.load(await store.load(`${scope}:recent`).catch(() => undefined));
         while (!signal.aborted) {
           const [command, ...args] = spec.command;
           if (!command) { run.state = 'auth_expired'; run.detail = { code: 'loop_failed' }; return; }
@@ -212,15 +231,32 @@ export function createScriptSessionAdapter(spec: ScriptSessionSpec, store: Sessi
           if (pid !== undefined) trackGroup(pid);
           child = proc;
           let ending = false;
-          // Close stdin, then SIGTERM the whole group, then SIGKILL whatever is left after the grace period.
-          const end = (): void => {
-            if (ending) return;
+          let graceTimer: ReturnType<typeof setTimeout> | undefined;
+          // Close stdin, then SIGTERM the whole group (POSIX) or wait for stdin-EOF exit (Windows),
+          // then SIGKILL / taskkill /T /F whatever is left after the grace period.
+          const end = (exited = false): void => {
+            if (ending) {
+              if (exited && !GROUPS && pid !== undefined) {
+                if (graceTimer) { clearTimeout(graceTimer); graceTimer = undefined; }
+                signalGroup(pid, 'SIGKILL');
+              }
+              return;
+            }
             ending = true;
             try { proc.stdin?.end(); } catch { /* already closed */ }
             if (pid === undefined) return;
             liveGroups.set(pid, 'terminating');
+            if (exited && !GROUPS) {
+              signalGroup(pid, 'SIGKILL');
+              return;
+            }
             signalGroup(pid, 'SIGTERM');
-            setTimeout(() => { signalGroup(pid, 'SIGKILL'); liveGroups.delete(pid); }, KILL_GRACE_MS).unref();
+            graceTimer = setTimeout(() => {
+              graceTimer = undefined;
+              signalGroup(pid, 'SIGKILL');
+              if (GROUPS) liveGroups.delete(pid);
+            }, KILL_GRACE_MS);
+            graceTimer.unref();
           };
           const closed = new Promise<number | null>((resolve) => {
             proc.once('close', (code) => resolve(code));
@@ -228,7 +264,7 @@ export function createScriptSessionAdapter(spec: ScriptSessionSpec, store: Sessi
           });
           proc.once('exit', () => {
             if (child === proc) child = undefined;
-            end(); // reap helpers the leader left behind
+            end(true); // reap helpers the leader left behind
           });
           proc.stdin.on('error', () => undefined);
           splitLines(proc.stderr, STDERR_LINE_BYTES, (line) => log(line), (prefix) => log(`${prefix} [truncated]`));
@@ -236,7 +272,8 @@ export function createScriptSessionAdapter(spec: ScriptSessionSpec, store: Sessi
           let chain: Promise<void> = Promise.resolve();
           let fatal: 'auth_expired' | 'conflict' | undefined;
           let overflowed = false;
-          signal.addEventListener('abort', end, { once: true });
+          const onAbort = (): void => end(false);
+          signal.addEventListener('abort', onAbort, { once: true });
           writeLine(proc, { type: 'hello', protocol: SCRIPT_PROTOCOL, instance_id: spec.instance_id, cursor: cursor ?? null });
           const onLine = (raw: string): void => {
             // Lines still buffered after exit/stop are read too: late receipts must not be lost.
@@ -278,12 +315,12 @@ export function createScriptSessionAdapter(spec: ScriptSessionSpec, store: Sessi
                 try {
                   if (signal.aborted) return;
                   // A replayed id the host already accepted is acknowledged again so the script can move on.
-                  if (recent.includes(inbound.event_key)) { writeLine(proc, { type: 'admitted', id: inbound.platform_event_id }); return; }
+                  if (recent.has(inbound.event_key)) { writeLine(proc, { type: 'admitted', id: inbound.platform_event_id }); return; }
                   while (!signal.aborted) {
                     const admitted = await sink.admit(inbound).catch(() => ({ decision: 'defer' as const }));
                     if (admitted.decision === 'accepted') {
-                      recent = [...recent, inbound.event_key].slice(-RECENT_CAP);
-                      await store.save(`${scope}:recent`, JSON.stringify(recent));
+                      recent.add(inbound.event_key);
+                      await store.save(`${scope}:recent`, recent.toJSON());
                       await store.save(scope, inbound.cursor);
                       writeLine(proc, { type: 'admitted', id: inbound.platform_event_id });
                       break;
@@ -303,9 +340,9 @@ export function createScriptSessionAdapter(spec: ScriptSessionSpec, store: Sessi
             end();
           });
           const code = await closed;
-          signal.removeEventListener('abort', end);
+          signal.removeEventListener('abort', onAbort);
           if (child === proc) child = undefined;
-          end();
+          end(true);
           // Every receipt the script managed to write has been read by now; the rest can never arrive.
           settleAll(unknownReceipt('script_exited'));
           await chain.catch(() => undefined);

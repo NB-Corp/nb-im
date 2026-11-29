@@ -304,6 +304,7 @@ function buildOneBot(spec: OneBotSpec, store: SessionCursorStore, key: string): 
   }
   async function send(message: SessionOutbound, signal?: AbortSignal): Promise<SessionReceipt> {
     if (message.type === 'edit_text') return failed('unsupported', 'onebot_unsupported_edit');
+    if (message.type === 'retract') return failed('unsupported', 'onebot_unsupported_retract');
     if (message.type === 'callback_ack' || (message.type === 'text' && message.buttons && message.buttons.length > 0)) {
       return failed('unsupported', 'onebot_unsupported_callback');
     }

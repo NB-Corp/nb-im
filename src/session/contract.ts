@@ -34,11 +34,12 @@ export type SessionMediaKind = 'image' | 'file' | 'voice' | 'audio' | 'video';
 export interface SessionAccount {
   platform: SessionPlatformId;
   account_id: string;
-  username?: string;
 }
 export interface SessionPeer {
   chat_id: string;
   sender_id: string;
+  /** Cross-app platform union ID when available (e.g. Feishu `on_*`). */
+  sender_union_id?: string;
   /** "0" when the platform message has no topic. */
   topic_id: string;
   chat_kind?: SessionChatKind;
@@ -82,7 +83,7 @@ export interface SessionInbound {
   cursor: string;
 }
 export type SessionAdmit =
-  | { decision: 'accepted'; callback_ack?: string }
+  | { decision: 'accepted'; callback_ack?: string; callback_card?: Record<string, unknown> }
   | { decision: 'defer' };
 export interface SessionSink {
   /** Record the drop or the prompt receipt. Do not run a model turn inside this call. */
@@ -99,15 +100,26 @@ export interface SessionTarget {
   reply_context?: string;
   chat_kind?: SessionChatKind;
 }
+export type SessionButtonStyle = 'primary' | 'default' | 'danger';
 export interface SessionButton {
-  data: string;
   label: string;
+  data?: string;
+  url?: string;
+  style?: SessionButtonStyle;
+}
+export type SessionCardTemplate = 'blue' | 'wathet' | 'orange' | 'red' | 'carmine' | 'green' | 'grey';
+export interface SessionCardOptions {
+  title?: string;
+  template?: SessionCardTemplate;
+  layout?: 'stack' | 'ab_columns';
+  image_labels?: readonly string[];
 }
 export type SessionOutbound =
-  | { type: 'text'; target: SessionTarget; text: string; buttons?: readonly SessionButton[] }
-  | { type: 'edit_text'; target: SessionTarget; message_id: string; text: string; buttons?: readonly SessionButton[] }
+  | { type: 'text'; target: SessionTarget; text: string; buttons?: readonly SessionButton[]; images?: readonly SessionMedia[]; card?: SessionCardOptions }
+  | { type: 'edit_text'; target: SessionTarget; message_id: string; text: string; buttons?: readonly SessionButton[]; images?: readonly SessionMedia[]; card?: SessionCardOptions }
+  | { type: 'retract'; target: SessionTarget; message_id: string }
   | { type: 'text_parts'; target: SessionTarget; parts: readonly string[] }
-  | { type: 'media'; target: SessionTarget; media: SessionMedia; caption?: string }
+  | { type: 'media'; target: SessionTarget; media: SessionMedia; caption?: string; buttons?: readonly SessionButton[] }
   | { type: 'callback_ack'; callback_id: string; text?: string };
 export interface SessionReceipt {
   status: 'accepted' | 'failed' | 'unknown' | 'conflict';
@@ -146,7 +158,7 @@ export interface TelegramBotTransport {
   download(file_path: string, signal: AbortSignal): Promise<{ ok: true; bytes: Uint8Array } | { ok: false }>;
 }
 export interface FeishuRequest {
-  op: 'create_message' | 'reply_message' | 'update_message' | 'upload_image' | 'upload_file' | 'download';
+  op: 'create_message' | 'reply_message' | 'update_message' | 'patch_message' | 'delete_message' | 'upload_image' | 'upload_file' | 'download';
   chat_id?: string;
   message_id?: string;
   msg_type?: string;
@@ -410,4 +422,43 @@ export function validInstanceId(value: string): boolean {
 }
 export function cursorScope(instanceId: string): string {
   return `nb-im-session:${instanceId}`;
+}
+
+export interface RecentEventKeySet {
+  has(key: string): boolean;
+  add(key: string): void;
+  load(raw: string | undefined): void;
+  toJSON(): string;
+}
+
+/** Bounded FIFO set for inbound event-key deduplication (O(1) lookup, JSON-array persisted). */
+export function createRecentEventKeySet(capacity = 512): RecentEventKeySet {
+  const cap = Math.max(1, Math.trunc(capacity));
+  const keys = new Set<string>();
+  const add = (key: string): void => {
+    if (keys.has(key)) keys.delete(key);
+    keys.add(key);
+    while (keys.size > cap) {
+      const oldest = keys.values().next().value;
+      if (oldest !== undefined) keys.delete(oldest);
+      else break;
+    }
+  };
+  return {
+    has: (key) => keys.has(key),
+    add,
+    load(raw) {
+      keys.clear();
+      if (!raw) return;
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (typeof item === 'string') add(item);
+          }
+        }
+      } catch { /* Old/invalid dedup state starts fresh. */ }
+    },
+    toJSON: () => JSON.stringify([...keys]),
+  };
 }

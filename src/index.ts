@@ -23,7 +23,8 @@ export { SESSION_CONTRACT, TELEGRAM_TEXT_CHARACTERS, TELEGRAM_CAPTION_CHARACTERS
   TELEGRAM_CALLBACK_DATA_BYTES, TELEGRAM_DOWNLOAD_BYTES, TELEGRAM_IMAGE_BYTES,
   TELEGRAM_FILE_BYTES, TELEGRAM_VOICE_BYTES, FEISHU_TEXT_UTF8_BYTES, FEISHU_CARD_UTF8_BYTES,
   FEISHU_IMAGE_BYTES, FEISHU_FILE_BYTES, WECOM_AIBOT_MARKDOWN_UTF8_BYTES, splitSessionText, splitFeishuText } from './session/contract.ts';
-export type { SessionAccount, SessionAdmit, SessionAdapter, SessionButton, SessionChatKind, SessionConnectionDetail,
+export type { SessionAccount, SessionAdmit, SessionAdapter, SessionButton, SessionButtonStyle, SessionCardOptions,
+  SessionCardTemplate, SessionChatKind, SessionConnectionDetail,
   SessionCursorStore, SessionIdentity, SessionInbound, SessionInboundPart, SessionInboundPayload,
   SessionInboundUnavailableReason, SessionLimits, SessionMedia,
   SessionOutbound, SessionPeer, SessionPlatformId, SessionReceipt, SessionRunState, SessionSink,

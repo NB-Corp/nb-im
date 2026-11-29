@@ -194,9 +194,11 @@ async function dispatch(client: lark.Client, request: FeishuRequest, signal: Abo
   if (signal.aborted) throw abortError();
   try {
     if (request.op === 'create_message') {
+      const receiveId = request.chat_id ?? '';
+      const receiveIdType = /^ou_/u.test(receiveId) ? 'open_id' : /^on_/u.test(receiveId) ? 'union_id' : 'chat_id';
       const response = await client.im.message.create({
-        data: { receive_id: request.chat_id ?? '', msg_type: request.msg_type ?? 'text', content: request.content ?? '' },
-        params: { receive_id_type: 'chat_id' },
+        data: { receive_id: receiveId, msg_type: request.msg_type ?? 'text', content: request.content ?? '' },
+        params: { receive_id_type: receiveIdType },
       });
       const messageId = response.data?.message_id;
       return { ok: response.code === 0 || (response.code === undefined && typeof messageId === 'string'),
@@ -217,6 +219,24 @@ async function dispatch(client: lark.Client, request: FeishuRequest, signal: Abo
         path: { message_id: request.message_id ?? '' },
       });
       return { ok: response.code === 0 || response.code === undefined,
+        ...(request.message_id ? { message_id: request.message_id } : {}),
+        ...(response.code === undefined ? {} : { code: response.code }) };
+    }
+    if (request.op === 'patch_message') {
+      const response = await client.im.message.patch({
+        data: { content: request.content ?? '' },
+        path: { message_id: request.message_id ?? '' },
+      });
+      return { ok: response.code === 0 || response.code === undefined,
+        ...(request.message_id ? { message_id: request.message_id } : {}),
+        ...(response.code === undefined ? {} : { code: response.code }) };
+    }
+    if (request.op === 'delete_message') {
+      const response = await client.im.message.delete({
+        path: { message_id: request.message_id ?? '' },
+      });
+      const idempotent = response.code === 230001 || response.code === 230011;
+      return { ok: response.code === 0 || response.code === undefined || idempotent,
         ...(request.message_id ? { message_id: request.message_id } : {}),
         ...(response.code === undefined ? {} : { code: response.code }) };
     }
@@ -242,6 +262,10 @@ async function dispatch(client: lark.Client, request: FeishuRequest, signal: Abo
     return await readBounded(response.getReadableStream(), signal);
   } catch (error) {
     if (signal.aborted || isAbort(error)) throw abortError();
-    return errorResponse(error);
+    const mapped = errorResponse(error);
+    if (request.op === 'delete_message' && (mapped.code === 230001 || mapped.code === 230011)) {
+      return { ok: true, ...(request.message_id ? { message_id: request.message_id } : {}), code: mapped.code };
+    }
+    return mapped;
   }
 }
