@@ -1,16 +1,18 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { FeishuConnection, FeishuRequest, FeishuResponse, SessionAccount, SessionAdapter,
   SessionAdmit, SessionButton, SessionCardOptions, SessionChatKind, SessionCursorStore, SessionIdentity, SessionInbound,
   SessionInboundPart, SessionLimits, SessionMedia, SessionMediaKind, SessionOutbound, SessionReactionReceipt,
   SessionReactionTarget, SessionReceipt, SessionSink, SessionSpec, SessionTarget } from './contract.ts';
 import { FEISHU_CARD_UTF8_BYTES, FEISHU_FILE_BYTES, FEISHU_IMAGE_BYTES, FEISHU_TEXT_UTF8_BYTES,
-  accepted, cursorScope, failed, feishuTextContent, isAbort, unknownReceipt,
+  accepted, createRecentEventKeySet, cursorScope, failed, feishuTextContent, isAbort, unknownReceipt,
   utf8Size } from './contract.ts';
-import { loadSeen, remember, seenCursor } from './cursor.ts';
+import { SEEN_CAP, loadSeen, seenCursor } from './cursor.ts';
 import { createSessionRun } from './loop.ts';
 import { sessionFingerprint, shareSession } from './registry.ts';
 import { createFeishuSdkConnection } from './feishu-sdk.ts';
 
 const RESOURCE_CAP = 100 * 1024 * 1024;
+const DOWNLOAD_RETRY_DELAYS_MS = [250, 750] as const;
 const VOICE_MIME = ['audio/ogg', 'audio/opus'] as const;
 const IMAGE_MIME = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif',
   'image/bmp', 'image/x-icon', 'image/vnd.microsoft.icon', 'image/tiff', 'image/heic']);
@@ -44,6 +46,41 @@ type FeishuPostToken =
   | { type: 'text'; text: string }
   | { type: 'newline' }
   | { type: 'media'; kind: SessionMediaKind; resourceKey: string; fileName?: string };
+type FeishuMentionLookup = {
+  keyMap: Map<string, string>;
+  idMap: Map<string, string>;
+};
+
+function feishuMentionLookup(value: unknown): FeishuMentionLookup {
+  const keyMap = new Map<string, string>();
+  const idMap = new Map<string, string>();
+  if (!Array.isArray(value) || value.length === 0) return { keyMap, idMap };
+  for (const item of value) {
+    const entry = record(item);
+    const name = typeof entry?.name === 'string' ? entry.name.trim() : '';
+    if (!name) continue;
+    const display = name.startsWith('@') ? name : `@${name}`;
+    if (typeof entry?.key === 'string' && entry.key.length > 0) keyMap.set(entry.key, display);
+    const id = record(entry?.id);
+    if (typeof id?.open_id === 'string' && id.open_id.length > 0) idMap.set(id.open_id, display);
+    if (typeof id?.user_id === 'string' && id.user_id.length > 0) idMap.set(id.user_id, display);
+    if (typeof entry?.id === 'string' && entry.id.length > 0) idMap.set(entry.id, display);
+  }
+  return { keyMap, idMap };
+}
+function replaceMentionKeys(text: string, keyMap: ReadonlyMap<string, string>): string {
+  if (keyMap.size === 0 || text.length === 0) return text;
+  const keys = [...keyMap.keys()].sort((a, b) => b.length - a.length);
+  const pattern = new RegExp(keys.map((key) => key.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')).join('|'), 'gu');
+  return text.replace(pattern, (matched) => keyMap.get(matched) ?? matched);
+}
+function isRetryableDownloadFailure(response: FeishuResponse | undefined): boolean {
+  if (!response) return true;
+  if (response.ok || response.too_large) return false;
+  if (response.code === 99991400) return true;
+  if (response.http_status === undefined) return response.code === undefined;
+  return response.http_status === 408 || response.http_status === 429 || response.http_status >= 500;
+}
 
 function resolvePostBody(content: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
   if (!content) return undefined;
@@ -54,9 +91,9 @@ function resolvePostBody(content: Record<string, unknown> | undefined): Record<s
   }
   return content;
 }
-function collectPostNode(node: unknown, out: FeishuPostToken[]): void {
+function collectPostNode(node: unknown, out: FeishuPostToken[], mentions: FeishuMentionLookup): void {
   if (Array.isArray(node)) {
-    for (const item of node) collectPostNode(item, out);
+    for (const item of node) collectPostNode(item, out, mentions);
     return;
   }
   const body = record(node);
@@ -77,37 +114,43 @@ function collectPostNode(node: unknown, out: FeishuPostToken[]): void {
     return;
   }
   if (tag === 'at') {
-    const text = typeof body.text === 'string' && body.text.length > 0 ? body.text :
-      typeof body.user_name === 'string' && body.user_name.length > 0 ? `@${body.user_name}` :
-      typeof body.user_id === 'string' && body.user_id.length > 0 ? `@${body.user_id}` : '';
+    const rawUserId = typeof body.user_id === 'string' ? body.user_id : '';
+    const resolvedFromId = rawUserId
+      ? (mentions.keyMap.get(rawUserId) ?? mentions.idMap.get(rawUserId))
+      : undefined;
+    const text = typeof body.text === 'string' && body.text.length > 0 ? replaceMentionKeys(body.text, mentions.keyMap) :
+      typeof body.user_name === 'string' && body.user_name.length > 0 ?
+        (body.user_name.startsWith('@') ? body.user_name : `@${body.user_name}`) :
+      resolvedFromId ? resolvedFromId :
+      rawUserId.length > 0 ? (rawUserId.startsWith('@') ? rawUserId : `@${rawUserId}`) : '';
     if (text.length > 0) out.push({ type: 'text', text });
     return;
   }
   if (typeof body.text === 'string' && body.text.length > 0) {
-    out.push({ type: 'text', text: body.text });
+    out.push({ type: 'text', text: replaceMentionKeys(body.text, mentions.keyMap) });
   }
   for (const [key, value] of Object.entries(body)) {
-    if (key !== 'text' && key !== 'tag' && key !== 'image_key' && key !== 'file_key') collectPostNode(value, out);
+    if (key !== 'text' && key !== 'tag' && key !== 'image_key' && key !== 'file_key') collectPostNode(value, out, mentions);
   }
 }
-function collectPostTokens(content: Record<string, unknown> | undefined): FeishuPostToken[] {
+function collectPostTokens(content: Record<string, unknown> | undefined, mentions: FeishuMentionLookup): FeishuPostToken[] {
   const post = resolvePostBody(content);
   if (!post) return [];
   const tokens: FeishuPostToken[] = [];
   if (typeof post.title === 'string' && post.title.length > 0) {
-    tokens.push({ type: 'text', text: post.title });
+    tokens.push({ type: 'text', text: replaceMentionKeys(post.title, mentions.keyMap) });
   }
   if (Array.isArray(post.content)) {
     for (const row of post.content) {
       const rowStart = tokens.length;
       if (rowStart > 0 && tokens[rowStart - 1]?.type === 'text') tokens.push({ type: 'newline' });
-      collectPostNode(row, tokens);
+      collectPostNode(row, tokens, mentions);
       if (tokens.length === rowStart + 1 && tokens[rowStart]?.type === 'newline') tokens.pop();
     }
     return tokens;
   }
   for (const [key, value] of Object.entries(post)) {
-    if (key !== 'title') collectPostNode(value, tokens);
+    if (key !== 'title') collectPostNode(value, tokens, mentions);
   }
   return tokens;
 }
@@ -302,8 +345,9 @@ function buildFeishu(spec: FeishuSpec, store: SessionCursorStore, key: string): 
   const retry = spec.retry_ms ?? 1000;
   const account: SessionAccount = { platform: 'feishu_app', account_id: spec.app_id };
   let botOpenId: string | undefined;
-  let seen: string[] = [];
-  const seenSet = new Set<string>();
+  let botLookupInFlight: Promise<string | undefined> | undefined;
+  const recentKeys = createRecentEventKeySet(SEEN_CAP);
+  const inFlight = new Set<string>();
   const adapter = {
     platform: 'feishu_app' as const,
     instance_id: spec.instance_id,
@@ -325,8 +369,7 @@ function buildFeishu(spec: FeishuSpec, store: SessionCursorStore, key: string): 
 
   async function loop(signal: AbortSignal, sink: SessionSink): Promise<void> {
     currentSignal = signal;
-    seen = await loadSeen(store, scope);
-    for (const id of seen) seenSet.add(id);
+    for (const id of await loadSeen(store, scope)) recentKeys.add(id);
     while (!signal.aborted) {
       const attempt = new AbortController();
       let resolveDrop: () => void = () => undefined;
@@ -368,6 +411,19 @@ function buildFeishu(spec: FeishuSpec, store: SessionCursorStore, key: string): 
   function mismatched(event: Record<string, unknown>): boolean {
     return typeof event.app_id === 'string' && event.app_id !== spec.app_id;
   }
+  async function ensureBotOpenIdForMention(): Promise<void> {
+    if (botOpenId || !connection.resolveBotIdentity || currentSignal.aborted) return;
+    if (!botLookupInFlight) {
+      botLookupInFlight = connection.resolveBotIdentity(currentSignal)
+        .then((id) => {
+          if (typeof id === 'string' && safeId(id)) botOpenId = id;
+          return botOpenId;
+        })
+        .catch(() => undefined)
+        .finally(() => { botLookupInFlight = undefined; });
+    }
+    await botLookupInFlight;
+  }
   async function onMessage(event: unknown, sink: SessionSink): Promise<unknown> {
     const data = record(event) ?? {};
     const message = record(data.message);
@@ -376,31 +432,40 @@ function buildFeishu(spec: FeishuSpec, store: SessionCursorStore, key: string): 
     if (!eventId) return undefined;
     const eventKey = `feishu:${spec.app_id}:${eventId}`;
     if (mismatched(data)) { await keep(eventKey); return undefined; }
-    if (seenSet.has(eventKey)) return undefined;
-    const messageType = typeof message?.message_type === 'string' ? message.message_type : '';
-    if (messageType === 'sticker' || !message) { await keep(eventKey); return undefined; }
-    const identity = identityOf(data, message);
-    const content = parseContent(message.content);
-    let inbound: SessionInbound | 'drop' | 'skip' | undefined;
-    if (messageType === 'text') {
-      const text = typeof content?.text === 'string' ? content.text : '';
-      inbound = text.length > 0 ? eventOf(eventKey, eventId, identity, { type: 'text', text }) : 'drop';
-    } else if (messageType === 'post') {
-      inbound = await postEvent(eventKey, eventId, identity, message, content);
-    } else if (messageType === 'image' || messageType === 'audio' || messageType === 'file' || messageType === 'media') {
-      inbound = await mediaEvent(eventKey, eventId, identity, message, content, messageType);
-    } else inbound = 'drop';
-    if (inbound === 'skip' || currentSignal.aborted || run.state === 'stopped') return undefined;
-    if (inbound === 'drop' || !inbound) { await keep(eventKey); return undefined; }
-    inbound = attachMessageMetadata(inbound, message, botOpenId);
-    if (botOpenId && identity.sender_id === botOpenId) {
-      inbound = { ...inbound, is_self: true };
+    if (recentKeys.has(eventKey) || inFlight.has(eventKey)) return undefined;
+    inFlight.add(eventKey);
+    try {
+      const messageType = typeof message?.message_type === 'string' ? message.message_type : '';
+      if (messageType === 'sticker' || !message) { await keep(eventKey); return undefined; }
+      const identity = identityOf(data, message);
+      if (!botOpenId && identity.chat_kind === 'group' && Array.isArray(message.mentions) && message.mentions.length > 0) {
+        await ensureBotOpenIdForMention();
+      }
+      const content = parseContent(message.content);
+      const mentions = feishuMentionLookup(message.mentions);
+      let inbound: SessionInbound | 'drop' | 'skip' | undefined;
+      if (messageType === 'text') {
+        const text = typeof content?.text === 'string' ? replaceMentionKeys(content.text, mentions.keyMap) : '';
+        inbound = text.length > 0 ? eventOf(eventKey, eventId, identity, { type: 'text', text }) : 'drop';
+      } else if (messageType === 'post') {
+        inbound = await postEvent(eventKey, eventId, identity, message, content, mentions);
+      } else if (messageType === 'image' || messageType === 'audio' || messageType === 'file' || messageType === 'media') {
+        inbound = await mediaEvent(eventKey, eventId, identity, message, content, messageType, mentions);
+      } else inbound = 'drop';
+      if (inbound === 'skip' || currentSignal.aborted || run.state === 'stopped') return undefined;
+      if (inbound === 'drop' || !inbound) { await keep(eventKey); return undefined; }
+      inbound = attachMessageMetadata(inbound, message, botOpenId);
+      if (botOpenId && identity.sender_id === botOpenId) {
+        inbound = { ...inbound, is_self: true };
+      }
+      if (identity.topic_id !== '0' && typeof message.message_id === 'string' && safeId(message.message_id)) {
+        inbound = { ...inbound, reply_context: message.message_id };
+      }
+      await admitOrRetry(inbound, sink);
+      return undefined;
+    } finally {
+      inFlight.delete(eventKey);
     }
-    if (identity.topic_id !== '0' && typeof message.message_id === 'string' && safeId(message.message_id)) {
-      inbound = { ...inbound, reply_context: message.message_id };
-    }
-    await admitOrRetry(inbound, sink);
-    return undefined;
   }
   async function onCard(event: unknown, sink: SessionSink): Promise<unknown> {
     const data = record(event) ?? {};
@@ -419,47 +484,58 @@ function buildFeishu(spec: FeishuSpec, store: SessionCursorStore, key: string): 
     const eventId = typeof data.event_id === 'string' ? data.event_id : '';
     const eventKey = eventId ? `feishu:${spec.app_id}:${eventId}` :
       `feishu:${spec.app_id}:card:${messageId}:${callbackData}`;
-    if (!callbackData || seenSet.has(eventKey)) return undefined;
-    const chatId = typeof context?.open_chat_id === 'string' ? context.open_chat_id :
-      typeof data.open_chat_id === 'string' ? data.open_chat_id : '';
-    const operator = record(data.operator);
-    const sender = typeof operator?.open_id === 'string' ? operator.open_id : '0';
-    const senderUnionId = typeof operator?.union_id === 'string' && safeId(operator.union_id) ? operator.union_id : undefined;
-    const topic = typeof record(value)?.topic_id === 'string' ? record(value)?.topic_id as string : '0';
-    const rawKind = record(value)?.chat_kind;
-    const chatKind = rawKind === 'private' ? 'private' as const : rawKind === 'group' ? 'group' as const : undefined;
-    const identity: SessionIdentity = {
-      ...account,
-      chat_id: chatId,
-      sender_id: sender,
-      ...(senderUnionId ? { sender_union_id: senderUnionId } : {}),
-      topic_id: topic,
-      ...(chatKind ? { chat_kind: chatKind } : {}),
-    };
-    const inbound = eventOf(eventKey, eventId || messageId, identity, {
-      type: 'callback', callback_id: eventKey, data: callbackData,
-      ...(messageId ? { message_id: messageId } : {}),
-    });
-    const decision = await admitOrRetry(
-      messageId && safeId(messageId) ? { ...inbound, reply_to_message_id: messageId } : inbound,
-      sink,
-    );
-    const ack = decision.decision === 'accepted' && decision.callback_ack ? decision.callback_ack : 'ok';
-    const callbackCard = decision.decision === 'accepted' ? decision.callback_card : undefined;
-    return { toast: { type: 'info', content: ack }, ...(callbackCard ? { card: { type: 'raw', data: callbackCard } } : {}) };
+    if (!callbackData || recentKeys.has(eventKey) || inFlight.has(eventKey)) return undefined;
+    inFlight.add(eventKey);
+    try {
+      const chatId = typeof context?.open_chat_id === 'string' ? context.open_chat_id :
+        typeof data.open_chat_id === 'string' ? data.open_chat_id : '';
+      const operator = record(data.operator);
+      const sender = typeof operator?.open_id === 'string' ? operator.open_id : '0';
+      const senderUnionId = typeof operator?.union_id === 'string' && safeId(operator.union_id) ? operator.union_id : undefined;
+      const topic = typeof record(value)?.topic_id === 'string' ? record(value)?.topic_id as string : '0';
+      const rawKind = record(value)?.chat_kind;
+      const chatKind = rawKind === 'private' ? 'private' as const : rawKind === 'group' ? 'group' as const : undefined;
+      const identity: SessionIdentity = {
+        ...account,
+        chat_id: chatId,
+        sender_id: sender,
+        ...(senderUnionId ? { sender_union_id: senderUnionId } : {}),
+        topic_id: topic,
+        ...(chatKind ? { chat_kind: chatKind } : {}),
+      };
+      const inbound = eventOf(eventKey, eventId || messageId, identity, {
+        type: 'callback', callback_id: eventKey, data: callbackData,
+        ...(messageId ? { message_id: messageId } : {}),
+      });
+      const decision = await admitOrRetry(
+        messageId && safeId(messageId) ? { ...inbound, reply_to_message_id: messageId } : inbound,
+        sink,
+      );
+      const ack = decision.decision === 'accepted' && decision.callback_ack ? decision.callback_ack : 'ok';
+      const callbackCard = decision.decision === 'accepted' ? decision.callback_card : undefined;
+      return { toast: { type: 'info', content: ack }, ...(callbackCard ? { card: { type: 'raw', data: callbackCard } } : {}) };
+    } finally {
+      inFlight.delete(eventKey);
+    }
   }
   async function admitOrRetry(inbound: SessionInbound, sink: SessionSink): Promise<SessionAdmit> {
     let decision: SessionAdmit;
     try { decision = await sink.admit(inbound); }
-    catch { decision = { decision: 'defer' }; }
+    catch (error) {
+      console.error(`feishu admit error (${inbound.event_key}): ${error instanceof Error ? error.message : String(error)}`);
+      decision = { decision: 'defer' };
+    }
     if (decision.decision !== 'accepted') throw new Error('feishu_deferred');
     await keep(inbound.event_key);
     return decision;
   }
+  function recentKeyList(): string[] {
+    return JSON.parse(recentKeys.toJSON()) as string[];
+  }
   async function keep(eventKey: string): Promise<void> {
-    if (seenSet.has(eventKey)) return;
-    seenSet.add(eventKey);
-    await remember(store, scope, seen, eventKey);
+    if (recentKeys.has(eventKey)) return;
+    recentKeys.add(eventKey);
+    await store.save(scope, seenCursor(recentKeyList()));
   }
   function identityOf(data: Record<string, unknown>, message: Record<string, unknown>): SessionIdentity {
     const sender = record(record(data.sender)?.sender_id);
@@ -476,19 +552,39 @@ function buildFeishu(spec: FeishuSpec, store: SessionCursorStore, key: string): 
   function eventOf(eventKey: string, platformId: string, identity: SessionIdentity,
     payload: SessionInbound['payload']): SessionInbound {
     return { event_key: eventKey, platform_event_id: platformId || eventKey, identity, payload,
-      cursor: seenCursor(seen.concat(eventKey)) };
+      cursor: seenCursor(recentKeyList().concat(eventKey)) };
   }
   async function loadResource(kind: SessionMediaKind, messageId: string, resourceKey: string,
     fileName?: string): Promise<Extract<SessionInboundPart, { type: 'media' | 'media_unavailable' }> | 'skip'> {
-    if (currentSignal.aborted || run.state === 'stopped') return 'skip';
-    if (!resourceKey || !messageId) return { type: 'media_unavailable', kind, reason: 'download_failed' };
+    if (!resourceKey || !messageId) {
+      if (currentSignal.aborted || run.state === 'stopped') return 'skip';
+      return { type: 'media_unavailable', kind, reason: 'download_failed' };
+    }
+    const retryDelays = retry === 0 ? [0, 0] : DOWNLOAD_RETRY_DELAYS_MS;
     let response: FeishuResponse | undefined;
-    try {
-      response = await connection.send({ op: 'download', message_id: messageId, resource_key: resourceKey,
-        resource_type: kind === 'image' ? 'image' : 'file' }, currentSignal);
-    } catch (error) {
-      if (currentSignal.aborted || isAbort(error)) return 'skip';
-      response = undefined;
+    for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+      if (currentSignal.aborted || run.state === 'stopped') return 'skip';
+      try {
+        response = await connection.send({ op: 'download', message_id: messageId, resource_key: resourceKey,
+          resource_type: kind === 'image' ? 'image' : 'file' }, currentSignal);
+      } catch (error) {
+        if (currentSignal.aborted || isAbort(error)) return 'skip';
+        response = undefined;
+      }
+      if (currentSignal.aborted) return 'skip';
+      if (response?.too_large || (response?.bytes && response.bytes.byteLength > RESOURCE_CAP)) {
+        return { type: 'media_unavailable', kind, reason: 'too_large' };
+      }
+      if (response?.ok && response.bytes) break;
+      if (attempt === retryDelays.length || !isRetryableDownloadFailure(response)) break;
+      const waitMs = retryDelays[attempt]!;
+      if (waitMs > 0) {
+        try {
+          await sleep(waitMs, undefined, { signal: currentSignal });
+        } catch (error) {
+          if (currentSignal.aborted || isAbort(error)) return 'skip';
+        }
+      }
     }
     if (currentSignal.aborted) return 'skip';
     if (!response) return { type: 'media_unavailable', kind, reason: 'download_failed' };
@@ -506,8 +602,9 @@ function buildFeishu(spec: FeishuSpec, store: SessionCursorStore, key: string): 
     return { type: 'media', media: { kind, filename, mime, bytes: response.bytes } };
   }
   async function postEvent(eventKey: string, eventId: string, identity: SessionIdentity,
-    message: Record<string, unknown>, content: Record<string, unknown> | undefined): Promise<SessionInbound | 'drop' | 'skip'> {
-    const tokens = collectPostTokens(content);
+    message: Record<string, unknown>, content: Record<string, unknown> | undefined,
+    mentions: FeishuMentionLookup): Promise<SessionInbound | 'drop' | 'skip'> {
+    const tokens = collectPostTokens(content, mentions);
     const hasMedia = tokens.some((token) => token.type === 'media');
     if (!hasMedia) {
       const text = tokens.map((token) => token.type === 'text' ? token.text : '\n').join('');
@@ -540,7 +637,7 @@ function buildFeishu(spec: FeishuSpec, store: SessionCursorStore, key: string): 
   }
   async function mediaEvent(eventKey: string, eventId: string, identity: SessionIdentity,
     message: Record<string, unknown>, content: Record<string, unknown> | undefined,
-    messageType: string): Promise<SessionInbound | 'drop' | 'skip'> {
+    messageType: string, mentions: FeishuMentionLookup): Promise<SessionInbound | 'drop' | 'skip'> {
     const kind = messageType === 'image' ? 'image' as const :
       messageType === 'audio' ? 'voice' as const :
       messageType === 'media' ? 'video' as const : 'file' as const;
@@ -548,7 +645,8 @@ function buildFeishu(spec: FeishuSpec, store: SessionCursorStore, key: string): 
       typeof content?.image_key === 'string' ? content.image_key :
       typeof content?.file_key === 'string' ? content.file_key : '';
     const messageId = typeof message.message_id === 'string' ? message.message_id : '';
-    const caption = captionOf(content);
+    const rawCaption = captionOf(content);
+    const caption = rawCaption === undefined ? undefined : replaceMentionKeys(rawCaption, mentions.keyMap);
     const fileName = typeof content?.file_name === 'string' ? content.file_name : undefined;
     const loaded = await loadResource(kind, messageId, resourceKey, fileName);
     if (loaded === 'skip') return 'skip';

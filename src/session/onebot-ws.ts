@@ -168,7 +168,7 @@ export function createOneBotWsTransport(options: OneBotWsOptions = {}): OneBotTr
           headers[name.toLowerCase()] = Array.isArray(value) ? value[0] : value;
         }
         const url = request.url ?? '/';
-        if (!input.authorize(headers, url)) { socket.close(); return; }
+        if (headers.origin !== undefined || !input.authorize(headers, url)) { socket.close(); return; }
         input.accept(linkFrom(socket, roleFromHeader(headers['x-client-role'], url), options));
       });
       return { port };

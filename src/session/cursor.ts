@@ -1,6 +1,6 @@
 import type { SessionCursorStore } from './contract.ts';
 
-const SEEN_CAP = 2000;
+export const SEEN_CAP = 2000;
 
 export async function loadOffset(store: SessionCursorStore, scope: string): Promise<number> {
   const raw = await store.load(scope);

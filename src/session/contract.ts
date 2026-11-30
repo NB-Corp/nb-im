@@ -211,6 +211,8 @@ export interface FeishuConnection {
   open(handlers: FeishuHandlers, signal: AbortSignal): Promise<
     { ok: true; bot_open_id?: string } | { ok: false; reason: 'auth' | 'conflict' | 'transport' }>;
   send(request: FeishuRequest, signal: AbortSignal): Promise<FeishuResponse>;
+  /** Optional lazy bot identity lookup used to self-heal if /bot/v3/info failed transiently on startup. */
+  resolveBotIdentity?(signal: AbortSignal): Promise<string | undefined>;
 }
 export interface OneBotLink {
   role: 'universal' | 'api' | 'event';

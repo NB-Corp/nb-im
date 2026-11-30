@@ -27,7 +27,7 @@ export class Outbox {
     }
     this.db = new DatabaseSync(path);
     if (path !== ':memory:' && process.platform !== 'win32') chmodSync(path, 0o600);
-    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS deliveries (
         delivery_id TEXT PRIMARY KEY, idempotency_key TEXT UNIQUE NOT NULL,
         fingerprint TEXT NOT NULL, channel_id TEXT NOT NULL, category TEXT NOT NULL,
@@ -111,7 +111,7 @@ export class Outbox {
     const row = this.db.prepare('SELECT * FROM deliveries WHERE delivery_id = ?').get(id) as Row | undefined;
     return row && view(row);
   }
-  recover(now = new Date()): void {
+  private recoverInTx(now: Date): void {
     this.db.prepare(`UPDATE deliveries SET status = 'unknown', lease_until = NULL,
       result = ? WHERE status = 'sending' AND lease_until <= ?`)
       .run(JSON.stringify({ status: 'unknown', message_ids: [], retryable: false,
@@ -119,10 +119,13 @@ export class Outbox {
     this.db.prepare(`UPDATE deliveries SET status = 'expired' WHERE status = 'queued'
       AND expires_at <= ?`).run(now.toISOString());
   }
+  recover(now = new Date()): void {
+    this.recoverInTx(now);
+  }
   claim(now = new Date()): Row | undefined {
-    this.recover(now);
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      this.recoverInTx(now);
       const candidate = this.db.prepare(`SELECT * FROM deliveries WHERE status = 'queued'
         ORDER BY created_at, delivery_id LIMIT 1`).get() as Row | undefined;
       if (!candidate) { this.db.exec('COMMIT'); return undefined; }

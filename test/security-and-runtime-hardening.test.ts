@@ -1,0 +1,171 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { WebSocket } from 'ws';
+import { Outbox } from '../src/outbox.ts';
+import type { FeishuConnection, FeishuHandlers, OneBotTransport, SessionCursorStore, SessionInbound } from '../src/session/contract.ts';
+import { createFeishuSessionAdapter } from '../src/session/feishu.ts';
+import { createOneBotSessionAdapter } from '../src/session/onebot.ts';
+import { createOneBotWsTransport } from '../src/session/onebot-ws.ts';
+
+function memoryStore(): SessionCursorStore {
+  const map = new Map<string, string>();
+  return {
+    async load(scope) { return map.get(scope); },
+    async save(scope, cursor) { map.set(scope, cursor); },
+  };
+}
+
+test('OneBot reverse mode requires non-empty access_token, rejects Origin header, and ignores x-self-id before auth (#5da1a)', async () => {
+  assert.throws(() => createOneBotSessionAdapter({
+    platform: 'qq_onebot_v11',
+    mode: 'reverse',
+    endpoint: 'ws://127.0.0.1:9/',
+    listen_port: 0,
+    instance_id: 'qq.rev.notoken',
+  }, memoryStore()), /onebot_reverse_token_required/);
+
+  assert.throws(() => createOneBotSessionAdapter({
+    platform: 'qq_onebot_v11',
+    mode: 'reverse',
+    endpoint: 'ws://127.0.0.1:9/',
+    listen_port: 0,
+    access_token: '   ',
+    instance_id: 'qq.rev.blanktoken',
+  }, memoryStore()), /onebot_reverse_token_required/);
+
+  const token = 'secret_onebot_token_12345';
+  const inner = createOneBotWsTransport();
+  let port = 0;
+  const transport: OneBotTransport = {
+    connect: (input) => inner.connect(input),
+    download: inner.download?.bind(inner),
+    async listen(input) {
+      const listened = await inner.listen(input);
+      port = listened.port;
+      return listened;
+    },
+  };
+  const events: SessionInbound[] = [];
+  const adapter = createOneBotSessionAdapter({
+    platform: 'qq_onebot_v11',
+    mode: 'reverse',
+    endpoint: 'ws://127.0.0.1:9/',
+    listen_port: 0,
+    access_token: token,
+    instance_id: 'qq.rev.hardened',
+    transport,
+    retry_ms: 0,
+  }, memoryStore());
+  await adapter.start({ async admit(event) { events.push(event); return { decision: 'accepted' }; } });
+  try {
+    assert.ok(port > 0);
+    // 1. Unauthorized client attempting to poison x-self-id must be rejected without mutating selfHeader.
+    const badToken = new WebSocket(`ws://127.0.0.1:${port}/`, {
+      headers: { Authorization: 'Bearer wrong_token', 'X-Self-ID': '999999' },
+    });
+    await new Promise((resolve) => badToken.once('close', resolve));
+
+    // 2. Browser Origin header must be rejected even with a valid access_token.
+    const withOrigin = new WebSocket(`ws://127.0.0.1:${port}/?access_token=${encodeURIComponent(token)}`, {
+      headers: { Origin: 'https://evil.example', 'X-Self-ID': '888888' },
+    });
+    await new Promise((resolve) => withOrigin.once('close', resolve));
+
+    // 3. Legitimate client with valid token and no self_id in frame must not inherit poisoned 999999 or 888888.
+    const good = new WebSocket(`ws://127.0.0.1:${port}/`, {
+      headers: { Authorization: `Bearer ${token}`, 'X-Client-Role': 'Universal' },
+    });
+    await new Promise((resolve, reject) => { good.once('open', resolve); good.once('error', reject); });
+    good.send(JSON.stringify({ post_type: 'message', message_type: 'private', message_id: 77, user_id: 42, message: 'hello' }));
+    for (let i = 0; i < 40 && events.length < 1; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(events.length, 1);
+    assert.equal(events[0]?.event_key.includes('999999'), false);
+    assert.equal(events[0]?.event_key.includes('888888'), false);
+    good.close();
+  } finally {
+    await adapter.stop();
+  }
+});
+
+test('Feishu lazily resolves bot_open_id on first group @mention and deduplicates in-flight redeliveries (P1-6, P2-1)', async () => {
+  let handlers: FeishuHandlers | undefined;
+  let resolveCount = 0;
+  const connection: FeishuConnection = {
+    async open(h) {
+      handlers = h;
+      return { ok: true };
+    },
+    async send() {
+      return { ok: true };
+    },
+    async resolveBotIdentity() {
+      resolveCount += 1;
+      return 'ou_bot_healed';
+    },
+  };
+  const admitted: SessionInbound[] = [];
+  let releaseFirstAdmit: (() => void) | undefined;
+  const firstAdmitStarted = new Promise<void>((resolve) => {
+    const adapter = createFeishuSessionAdapter({
+      platform: 'feishu_app',
+      app_id: 'cli_aabbccddeeff0011',
+      app_secret: 'sec_test',
+      instance_id: 'feishu.hardened',
+      connection,
+      retry_ms: 0,
+    }, memoryStore());
+    void adapter.start({
+      async admit(event) {
+        admitted.push(event);
+        if (admitted.length === 1) {
+          resolve();
+          await new Promise<void>((r) => { releaseFirstAdmit = r; });
+        }
+        return { decision: 'accepted' };
+      },
+    }).then(async () => {
+      await firstAdmitStarted;
+      await adapter.stop();
+    });
+  });
+
+  // Wait for open()
+  for (let i = 0; i < 50 && !handlers; i += 1) await new Promise((r) => setTimeout(r, 10));
+  assert.ok(handlers);
+
+  const payload = {
+    event_id: 'evt_inflight_1',
+    sender: { sender_id: { open_id: 'ou_user_1' } },
+    message: {
+      message_id: 'om_1',
+      chat_id: 'oc_grp_1',
+      chat_type: 'group',
+      message_type: 'text',
+      content: JSON.stringify({ text: '@_user_1 合并' }),
+      mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot_healed' }, name: '小助手' }],
+    },
+  };
+
+  // Fire two concurrent deliveries of the same event_id while admit is still pending.
+  const p1 = handlers!.onMessage(payload);
+  await firstAdmitStarted;
+  const p2 = handlers!.onMessage(payload);
+  await p2;
+  releaseFirstAdmit?.();
+  await p1;
+
+  assert.equal(resolveCount, 1, 'bot identity should be resolved lazily once');
+  assert.equal(admitted.length, 1, 'in-flight redelivery must not admit twice');
+  assert.equal(admitted[0]?.mentioned, true, 'lazy bot_open_id must mark group @bot mention');
+});
+
+test('Outbox configures SQLite busy_timeout=5000 for multi-process locking (P2-7)', () => {
+  const outbox = new Outbox(':memory:');
+  try {
+    const row = outbox.db.prepare('PRAGMA busy_timeout').get() as { timeout?: number; busy_timeout?: number };
+    const value = row.timeout ?? row.busy_timeout;
+    assert.equal(value, 5000);
+  } finally {
+    outbox.close();
+  }
+});

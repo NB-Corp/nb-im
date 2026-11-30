@@ -1,4 +1,5 @@
 import { Readable } from 'node:stream';
+import { setTimeout as sleep } from 'node:timers/promises';
 import * as lark from '@larksuiteoapi/node-sdk';
 import type { FeishuConnection, FeishuRequest, FeishuResponse } from './contract.ts';
 import { abortError, isAbort } from './contract.ts';
@@ -78,6 +79,7 @@ async function readBounded(stream: Readable, signal: AbortSignal): Promise<Feish
 }
 
 const BOT_INFO_TIMEOUT_MS = 2_000;
+const BOT_INFO_RETRY_DELAYS_MS = [500, 1_500, 3_000, 5_000, 10_000] as const;
 
 async function fetchBotOpenId(client: lark.Client, signal: AbortSignal): Promise<string | undefined> {
   if (signal.aborted) return undefined;
@@ -127,6 +129,48 @@ export function createFeishuSdkConnection(input: {
     appId: input.appId, appSecret: input.appSecret, appType: lark.AppType.SelfBuild,
     domain: lark.Domain.Feishu, loggerLevel: lark.LoggerLevel.error, logger: silentLogger,
   });
+  let knownBotOpenId: string | undefined;
+  let botInfoInFlight: Promise<string | undefined> | undefined;
+  let botRetryActive = false;
+
+  const fetchBotOpenIdOnce = (signal: AbortSignal): Promise<string | undefined> => {
+    if (knownBotOpenId) return Promise.resolve(knownBotOpenId);
+    if (botInfoInFlight) return botInfoInFlight;
+    botInfoInFlight = fetchBotOpenId(botInfoClient, signal).then((id) => {
+      if (id) knownBotOpenId = id;
+      return id;
+    }).finally(() => {
+      botInfoInFlight = undefined;
+    });
+    return botInfoInFlight;
+  };
+
+  const ensureBotOpenId = (signal: AbortSignal, onResolved: (id: string) => void): void => {
+    if (knownBotOpenId) {
+      if (!signal.aborted) onResolved(knownBotOpenId);
+      return;
+    }
+    if (botRetryActive || signal.aborted) return;
+    botRetryActive = true;
+    void (async () => {
+      try {
+        for (let attempt = 0; attempt <= BOT_INFO_RETRY_DELAYS_MS.length; attempt += 1) {
+          if (signal.aborted || knownBotOpenId) break;
+          const id = await fetchBotOpenIdOnce(signal);
+          if (id) {
+            if (!signal.aborted) onResolved(id);
+            break;
+          }
+          const delayMs = BOT_INFO_RETRY_DELAYS_MS[attempt];
+          if (delayMs === undefined || signal.aborted) break;
+          try { await sleep(delayMs, undefined, { signal }); } catch { break; }
+        }
+      } finally {
+        botRetryActive = false;
+      }
+    })();
+  };
+
   return {
     open(handlers, signal) {
       if (signal.aborted) return Promise.resolve({ ok: false, reason: 'transport' });
@@ -151,12 +195,15 @@ export function createFeishuSdkConnection(input: {
           wsConfig: { pingTimeout: input.pingTimeout ?? 15 },
           onReady: () => {
             finish({ ok: true });
-            void fetchBotOpenId(botInfoClient, signal).then((botOpenId) => {
-              if (botOpenId && !signal.aborted) handlers.onBotIdentity?.(botOpenId);
-            });
+            ensureBotOpenId(signal, (botOpenId) => handlers.onBotIdentity?.(botOpenId));
           },
           onReconnecting: () => { if (!signal.aborted) handlers.onReconnecting?.(); },
-          onReconnected: () => { if (!signal.aborted) handlers.onReconnected?.(); },
+          onReconnected: () => {
+            if (!signal.aborted) {
+              handlers.onReconnected?.();
+              if (!knownBotOpenId) ensureBotOpenId(signal, (botOpenId) => handlers.onBotIdentity?.(botOpenId));
+            }
+          },
           onError: (error) => {
             if (ready || settled) handlers.onDisconnect();
             else finish({ ok: false, reason: classify(error) });
@@ -179,6 +226,7 @@ export function createFeishuSdkConnection(input: {
       });
     },
     send: (request, signal) => dispatch(client, request, signal),
+    resolveBotIdentity: (signal) => fetchBotOpenIdOnce(signal),
   };
 }
 function errorResponse(error: unknown): FeishuResponse {

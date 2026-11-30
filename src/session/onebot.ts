@@ -55,7 +55,8 @@ function sameToken(expected: string, presented: string | undefined): boolean {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 function authorized(expected: string | undefined, headers: Record<string, string | undefined>, url: string): boolean {
-  if (!expected) return true;
+  if (!expected || !expected.trim()) return false;
+  if (headers.origin !== undefined || headers.Origin !== undefined) return false;
   const header = headers.authorization ?? headers.Authorization;
   if (typeof header === 'string' && header.startsWith('Bearer ') && sameToken(expected, header.slice(7))) return true;
   try {
@@ -94,6 +95,9 @@ function buildOneBot(spec: OneBotSpec, store: SessionCursorStore, key: string): 
   const endpoint = oneBotEndpoint(spec.endpoint);
   if (spec.mode === 'reverse' && (endpoint.hostname === '0.0.0.0' || endpoint.hostname === '::')) {
     throw new Error('onebot_listen_rejected');
+  }
+  if (spec.mode === 'reverse' && (!spec.access_token || !spec.access_token.trim())) {
+    throw new Error('onebot_reverse_token_required');
   }
   const transport = spec.transport ?? createOneBotWsTransport();
   const scope = cursorScope(spec.instance_id);
@@ -138,9 +142,10 @@ function buildOneBot(spec: OneBotSpec, store: SessionCursorStore, key: string): 
       const port = spec.listen_port ?? Number(endpoint.port || 0);
       await transport.listen({ host: endpoint.hostname, port, signal,
         authorize: (headers, url) => {
+          if (!authorized(spec.access_token, headers, url)) return false;
           const selfId = headers['x-self-id'];
           if (typeof selfId === 'string' && /^[1-9]\d{0,15}$/u.test(selfId)) selfHeader = selfId;
-          return authorized(spec.access_token, headers, url);
+          return true;
         },
         accept: adopt });
       run.state = 'running';

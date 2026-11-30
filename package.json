@@ -51,6 +51,7 @@
     "test": "node --test --experimental-strip-types test/*.test.ts",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "check": "pnpm run test && pnpm run build"
+    "check:slop": "node scripts/check-diff-slop.mjs",
+    "check": "pnpm run check:slop && pnpm run test && pnpm run build"
   }
 }
