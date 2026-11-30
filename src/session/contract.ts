@@ -1,3 +1,5 @@
+import timersPromises from 'node:timers/promises';
+
 export const SESSION_CONTRACT = 'nb-im-session/1' as const;
 
 export const TELEGRAM_TEXT_CHARACTERS = 4096;
@@ -402,37 +404,39 @@ export function isAbort(error: unknown): boolean {
 export async function withRequestDeadline<T>(parent: AbortSignal, timeoutMs: number,
   work: (signal: AbortSignal) => Promise<T>): Promise<T> {
   if (parent.aborted) throw abortError();
-  const controller = new AbortController();
-  let rejectDeadline: (error: Error) => void = () => undefined;
-  const deadline = new Promise<never>((_resolve, reject) => { rejectDeadline = reject; });
-  const onAbort = (): void => {
-    rejectDeadline(abortError());
-    controller.abort();
-  };
-  const timer = setTimeout(() => {
-    rejectDeadline(new Error('request_timeout'));
-    controller.abort();
-  }, Math.max(1, timeoutMs));
-  parent.addEventListener('abort', onAbort, { once: true });
+  const timeout = new AbortController();
+  const settled = new AbortController();
+  const signal = AbortSignal.any([parent, timeout.signal]);
+  // Call via the namespace object so node:test mock.timers intercepts setTimeout in ESM.
+  const deadline = timersPromises.setTimeout(Math.max(1, timeoutMs), undefined, {
+    signal: AbortSignal.any([parent, settled.signal]),
+  }).then(
+    () => {
+      timeout.abort();
+      throw new Error('request_timeout');
+    },
+    () => {
+      throw abortError();
+    },
+  );
+  void deadline.catch(() => undefined);
   try {
-    return await Promise.race([Promise.resolve().then(() => work(controller.signal)), deadline]);
+    return await Promise.race([Promise.resolve().then(() => work(signal)), deadline]);
+  } catch (error) {
+    if (parent.aborted) throw abortError();
+    if (timeout.signal.aborted) throw new Error('request_timeout');
+    throw error;
   } finally {
-    clearTimeout(timer);
-    parent.removeEventListener('abort', onAbort);
+    settled.abort();
   }
 }
-export function delay(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const timer = setTimeout(done, ms > 0 ? ms : 0);
-    const onAbort = () => done();
-    function done(): void {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    }
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
+export async function delay(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return;
+  try {
+    await timersPromises.setTimeout(ms > 0 ? ms : 0, undefined, { signal });
+  } catch (error) {
+    if (!signal.aborted) throw error;
+  }
 }
 export function validInstanceId(value: string): boolean {
   return /^[A-Za-z0-9_.:-]{1,120}$/.test(value);

@@ -3,7 +3,7 @@ import type { FeishuConnection, FeishuRequest, FeishuResponse, SessionAccount, S
   SessionInboundPart, SessionLimits, SessionMedia, SessionMediaKind, SessionOutbound, SessionReactionReceipt,
   SessionReactionTarget, SessionReceipt, SessionSink, SessionSpec, SessionTarget } from './contract.ts';
 import { FEISHU_CARD_UTF8_BYTES, FEISHU_FILE_BYTES, FEISHU_IMAGE_BYTES, FEISHU_TEXT_UTF8_BYTES,
-  accepted, cursorScope, delay, failed, feishuTextContent, isAbort, unknownReceipt,
+  accepted, cursorScope, failed, feishuTextContent, isAbort, unknownReceipt,
   utf8Size } from './contract.ts';
 import { loadSeen, remember, seenCursor } from './cursor.ts';
 import { createSessionRun } from './loop.ts';
@@ -320,16 +320,7 @@ function buildFeishu(spec: FeishuSpec, store: SessionCursorStore, key: string): 
   let currentSignal: AbortSignal = new AbortController().signal;
   function bindSignal(caller: AbortSignal | undefined): AbortSignal {
     if (!caller || caller === currentSignal) return currentSignal;
-    if (caller.aborted || currentSignal.aborted) {
-      const done = new AbortController();
-      done.abort();
-      return done.signal;
-    }
-    const linked = new AbortController();
-    const abort = (): void => linked.abort();
-    caller.addEventListener('abort', abort, { once: true });
-    currentSignal.addEventListener('abort', abort, { once: true });
-    return linked.signal;
+    return AbortSignal.any([caller, currentSignal]);
   }
 
   async function loop(signal: AbortSignal, sink: SessionSink): Promise<void> {
