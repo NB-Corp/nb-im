@@ -136,6 +136,18 @@ export interface SessionLimits {
   image_bytes: number | null;
   file_bytes: number | null;
 }
+export interface SessionReactionTarget {
+  message_id: string;
+  emoji: string;
+  action: 'add' | 'remove';
+  reaction_id?: string;
+}
+export interface SessionReactionReceipt {
+  ok: boolean;
+  reaction_id?: string;
+  error_kind?: SessionErrorKind;
+  diagnostic_code?: string;
+}
 export interface SessionAdapter {
   readonly platform: SessionPlatformId;
   readonly instance_id: string;
@@ -146,6 +158,7 @@ export interface SessionAdapter {
   start(sink: SessionSink): Promise<void>;
   stop(): Promise<void>;
   send(message: SessionOutbound, signal?: AbortSignal): Promise<SessionReceipt>;
+  react?(target: SessionReactionTarget, signal?: AbortSignal): Promise<SessionReactionReceipt>;
 }
 
 export interface TelegramCall {
@@ -158,11 +171,14 @@ export interface TelegramBotTransport {
   download(file_path: string, signal: AbortSignal): Promise<{ ok: true; bytes: Uint8Array } | { ok: false }>;
 }
 export interface FeishuRequest {
-  op: 'create_message' | 'reply_message' | 'update_message' | 'patch_message' | 'delete_message' | 'upload_image' | 'upload_file' | 'download';
+  op: 'create_message' | 'reply_message' | 'update_message' | 'patch_message' | 'delete_message'
+    | 'create_reaction' | 'delete_reaction' | 'upload_image' | 'upload_file' | 'download';
   chat_id?: string;
   message_id?: string;
   msg_type?: string;
   content?: string;
+  emoji_type?: string;
+  reaction_id?: string;
   file_type?: string;
   file_name?: string;
   mime?: string;
@@ -173,6 +189,7 @@ export interface FeishuRequest {
 export interface FeishuResponse {
   ok: boolean;
   message_id?: string;
+  reaction_id?: string;
   key?: string;
   bytes?: Uint8Array;
   http_status?: number;

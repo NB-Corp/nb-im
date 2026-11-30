@@ -27,7 +27,8 @@ export type { SessionAccount, SessionAdmit, SessionAdapter, SessionButton, Sessi
   SessionCardTemplate, SessionChatKind, SessionConnectionDetail,
   SessionCursorStore, SessionIdentity, SessionInbound, SessionInboundPart, SessionInboundPayload,
   SessionInboundUnavailableReason, SessionLimits, SessionMedia,
-  SessionOutbound, SessionPeer, SessionPlatformId, SessionReceipt, SessionRunState, SessionSink,
+  SessionOutbound, SessionPeer, SessionPlatformId, SessionReactionReceipt, SessionReactionTarget,
+  SessionReceipt, SessionRunState, SessionSink,
   SessionSpec, SessionTarget } from './session/contract.ts';
 export { createSessionHub } from './session/hub.ts';
 export type { SessionHub } from './session/hub.ts';

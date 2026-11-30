@@ -1073,3 +1073,74 @@ test('Feishu adapter and SDK support retract (delete_message) idempotently on 23
     http.post = originalPost;
   }
 });
+
+test('Feishu adapter and SDK support message reactions (add/remove) idempotently on 231001/230011', async () => {
+  let deleteCall = 0;
+  const link = connection((req) => {
+    if (req.op === 'create_reaction') {
+      return { ok: true, reaction_id: `rxn_${req.emoji_type ?? 'x'}` } as { ok: boolean; reaction_id?: string };
+    }
+    if (req.op === 'delete_reaction') {
+      deleteCall += 1;
+      if (deleteCall === 1) return { ok: true, reaction_id: req.reaction_id } as { ok: boolean; reaction_id?: string };
+      return { ok: false, code: 231001 };
+    }
+    return { ok: true };
+  });
+  const adapter = createFeishuSessionAdapter({
+    platform: 'feishu_app', instance_id: 'fs.react', app_id: 'cli_react00000000001', app_secret: SECRET, connection: link, retry_ms: 0,
+  }, memory());
+  try {
+    await adapter.start({ async admit() { return { decision: 'accepted' }; } });
+    assert.equal(typeof adapter.react, 'function');
+    const added = await adapter.react!({ message_id: 'om_msg_1', emoji: 'Typing', action: 'add' });
+    assert.equal(added.ok, true);
+    assert.equal(added.reaction_id, 'rxn_Typing');
+    const badEmoji = await adapter.react!({ message_id: 'om_msg_1', emoji: 'bad emoji!', action: 'add' });
+    assert.equal(badEmoji.ok, false);
+    assert.equal(badEmoji.error_kind, 'bad_format');
+    const removed1 = await adapter.react!({ message_id: 'om_msg_1', emoji: 'Typing', action: 'remove', reaction_id: 'rxn_Typing' });
+    assert.equal(removed1.ok, true);
+    const removed2 = await adapter.react!({ message_id: 'om_msg_1', emoji: 'Typing', action: 'remove', reaction_id: 'rxn_Typing' });
+    assert.equal(removed2.ok, true);
+  } finally {
+    await adapter.stop();
+  }
+
+  const http = lark.defaultHttpInstance;
+  const originalRequest = http.request;
+  const originalPost = http.post;
+  const seen: Array<{ method: string; url: string; data?: unknown }> = [];
+  let delAttempts = 0;
+  http.post = (() => Promise.resolve({ code: 0, tenant_access_token: 'offline-token', expire: 7200 })) as typeof http.post;
+  http.request = ((config: { url?: string; method?: string; data?: unknown }) => {
+    const method = String(config.method ?? '').toUpperCase();
+    const url = String(config.url ?? '');
+    seen.push({ method, url, data: config.data });
+    if (method === 'POST' && url.includes('/reactions')) {
+      return Promise.resolve({ code: 0, data: { reaction_id: 'rxn_sdk_1' } });
+    }
+    delAttempts += 1;
+    if (delAttempts === 1) return Promise.resolve({ code: 0 });
+    return Promise.reject({ response: { status: 400, data: { code: 231001 } } });
+  }) as typeof http.request;
+  try {
+    const sdk = createFeishuSdkConnection({ appId: 'cli_react_sdk', appSecret: 'offline-secret' });
+    const c = await sdk.send({ op: 'create_reaction', message_id: 'om_r1', emoji_type: 'Typing' }, new AbortController().signal);
+    assert.equal(c.ok, true);
+    assert.equal(c.reaction_id, 'rxn_sdk_1');
+    const d1 = await sdk.send({ op: 'delete_reaction', message_id: 'om_r1', reaction_id: 'rxn_sdk_1' }, new AbortController().signal);
+    assert.equal(d1.ok, true);
+    const d2 = await sdk.send({ op: 'delete_reaction', message_id: 'om_r1', reaction_id: 'rxn_sdk_1' }, new AbortController().signal);
+    assert.equal(d2.ok, true);
+    assert.equal(d2.code, 231001);
+    assert.equal(seen[0]?.method, 'POST');
+    assert.ok(seen[0]?.url.includes('/im/v1/messages/om_r1/reactions'));
+    assert.deepEqual(seen[0]?.data, { reaction_type: { emoji_type: 'Typing' } });
+    assert.equal(seen[1]?.method, 'DELETE');
+    assert.ok(seen[1]?.url.includes('/im/v1/messages/om_r1/reactions/rxn_sdk_1'));
+  } finally {
+    http.request = originalRequest;
+    http.post = originalPost;
+  }
+});

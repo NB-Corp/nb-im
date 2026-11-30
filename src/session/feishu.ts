@@ -1,7 +1,7 @@
 import type { FeishuConnection, FeishuRequest, FeishuResponse, SessionAccount, SessionAdapter,
   SessionAdmit, SessionButton, SessionCardOptions, SessionChatKind, SessionCursorStore, SessionIdentity, SessionInbound,
-  SessionInboundPart, SessionLimits, SessionMedia, SessionMediaKind, SessionOutbound, SessionReceipt,
-  SessionSink, SessionSpec, SessionTarget } from './contract.ts';
+  SessionInboundPart, SessionLimits, SessionMedia, SessionMediaKind, SessionOutbound, SessionReactionReceipt,
+  SessionReactionTarget, SessionReceipt, SessionSink, SessionSpec, SessionTarget } from './contract.ts';
 import { FEISHU_CARD_UTF8_BYTES, FEISHU_FILE_BYTES, FEISHU_IMAGE_BYTES, FEISHU_TEXT_UTF8_BYTES,
   accepted, cursorScope, delay, failed, feishuTextContent, isAbort, unknownReceipt,
   utf8Size } from './contract.ts';
@@ -314,6 +314,7 @@ function buildFeishu(spec: FeishuSpec, store: SessionCursorStore, key: string): 
     start: (sink: SessionSink) => run.start((signal) => loop(signal, sink)),
     stop: () => run.stop(),
     send: (message: SessionOutbound, signal?: AbortSignal) => send(message, signal),
+    react: (target: SessionReactionTarget, signal?: AbortSignal) => react(target, signal),
   };
   const run = createSessionRun(key, adapter, retry);
   let currentSignal: AbortSignal = new AbortController().signal;
@@ -594,6 +595,39 @@ function buildFeishu(spec: FeishuSpec, store: SessionCursorStore, key: string): 
     } catch (error) {
       if (live.aborted || isAbort(error)) return unknownReceipt('cancelled_after_dispatch');
       return unknownReceipt('feishu_transport_unknown');
+    }
+  }
+  async function react(target: SessionReactionTarget, signal?: AbortSignal): Promise<SessionReactionReceipt> {
+    if (signal?.aborted || currentSignal.aborted || run.state === 'stopped') {
+      return { ok: false, error_kind: 'cancelled', diagnostic_code: 'cancelled' };
+    }
+    if (!target.message_id || !safeId(target.message_id)) {
+      return { ok: false, error_kind: 'bad_format', diagnostic_code: 'feishu_message_id' };
+    }
+    const live = bindSignal(signal);
+    try {
+      if (target.action === 'add') {
+        const emoji = target.emoji.trim();
+        if (!emoji || !/^[A-Za-z0-9_]{1,64}$/u.test(emoji)) {
+          return { ok: false, error_kind: 'bad_format', diagnostic_code: 'feishu_emoji_type' };
+        }
+        const res = await connection.send({ op: 'create_reaction', message_id: target.message_id, emoji_type: emoji }, live);
+        if (res.ok) return { ok: true, ...(res.reaction_id ? { reaction_id: res.reaction_id } : {}) };
+        const receipt = fromResponse(res);
+        return { ok: false, error_kind: receipt.error_kind, diagnostic_code: receipt.diagnostic_code };
+      }
+      if (!target.reaction_id || !safeId(target.reaction_id)) {
+        return { ok: false, error_kind: 'bad_format', diagnostic_code: 'feishu_reaction_id' };
+      }
+      const res = await connection.send({ op: 'delete_reaction', message_id: target.message_id, reaction_id: target.reaction_id }, live);
+      if (res.ok || res.code === 231001 || res.code === 230001 || res.code === 230011) {
+        return { ok: true, reaction_id: target.reaction_id };
+      }
+      const receipt = fromResponse(res);
+      return { ok: false, error_kind: receipt.error_kind, diagnostic_code: receipt.diagnostic_code };
+    } catch (error) {
+      if (live.aborted || isAbort(error)) return { ok: false, error_kind: 'cancelled', diagnostic_code: 'cancelled' };
+      return { ok: false, error_kind: 'unknown', diagnostic_code: 'feishu_transport_unknown' };
     }
   }
   function destination(target: SessionTarget): Pick<FeishuRequest, 'op' | 'chat_id' | 'message_id'> {

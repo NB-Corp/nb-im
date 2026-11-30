@@ -240,6 +240,29 @@ async function dispatch(client: lark.Client, request: FeishuRequest, signal: Abo
         ...(request.message_id ? { message_id: request.message_id } : {}),
         ...(response.code === undefined ? {} : { code: response.code }) };
     }
+    if (request.op === 'create_reaction') {
+      const response = await client.im.messageReaction.create({
+        path: { message_id: request.message_id ?? '' },
+        data: { reaction_type: { emoji_type: request.emoji_type ?? 'Typing' } },
+      });
+      const reactionId = response.data?.reaction_id;
+      return {
+        ok: response.code === 0 || (response.code === undefined && typeof reactionId === 'string'),
+        ...(reactionId ? { reaction_id: reactionId } : {}),
+        ...(response.code === undefined ? {} : { code: response.code }),
+      };
+    }
+    if (request.op === 'delete_reaction') {
+      const response = await client.im.messageReaction.delete({
+        path: { message_id: request.message_id ?? '', reaction_id: request.reaction_id ?? '' },
+      });
+      const idempotent = response.code === 231001 || response.code === 230001 || response.code === 230011;
+      return {
+        ok: response.code === 0 || response.code === undefined || idempotent,
+        ...(request.reaction_id ? { reaction_id: request.reaction_id } : {}),
+        ...(response.code === undefined ? {} : { code: response.code }),
+      };
+    }
     if (request.op === 'upload_image') {
       const response = await client.im.image.create({
         data: { image_type: 'message', image: Buffer.from(request.bytes ?? new Uint8Array()) },
@@ -265,6 +288,9 @@ async function dispatch(client: lark.Client, request: FeishuRequest, signal: Abo
     const mapped = errorResponse(error);
     if (request.op === 'delete_message' && (mapped.code === 230001 || mapped.code === 230011)) {
       return { ok: true, ...(request.message_id ? { message_id: request.message_id } : {}), code: mapped.code };
+    }
+    if (request.op === 'delete_reaction' && (mapped.code === 231001 || mapped.code === 230001 || mapped.code === 230011)) {
+      return { ok: true, ...(request.reaction_id ? { reaction_id: request.reaction_id } : {}), code: mapped.code };
     }
     return mapped;
   }
