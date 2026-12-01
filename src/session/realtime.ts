@@ -168,6 +168,7 @@ export function createRealtimeSessionAdapter(spec: RealtimeSpec, store: SessionC
     // Serialize duplicates while a sink has deferred one. Store only bounded event keys, never media/secrets.
     let chain: Promise<void> = Promise.resolve();
     const recent = createRecentEventKeySet();
+    const matrixOwners = new Map<string, string>();
     const adapter: SessionAdapter = {
       platform: spec.platform, instance_id: spec.instance_id,
       get account() { return { platform: spec.platform, account_id: accountId }; },
@@ -177,6 +178,18 @@ export function createRealtimeSessionAdapter(spec: RealtimeSpec, store: SessionC
       start: (sink) => run.start(async (signal) => {
         liveSignal = signal;
         recent.load(await store.load(`${scope}:recent`));
+        try {
+          const savedOwners = await store.load(`${scope}:owners`);
+          if (savedOwners) {
+            for (const entry of JSON.parse(savedOwners) as unknown[]) {
+              if (Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[1] === 'string') {
+                matrixOwners.set(entry[0], entry[1]);
+              }
+            }
+          }
+        } catch {
+          matrixOwners.clear();
+        }
         while (!signal.aborted) {
           try {
             await connection.run({
@@ -193,6 +206,20 @@ export function createRealtimeSessionAdapter(spec: RealtimeSpec, store: SessionC
                   const eventKey = `${baseKey}:0`;
                   const count = message.op === 'retract' || message.files.length ? 1 : (message.text ? 1 : 0);
                   if (!count || recent.has(eventKey)) return;
+                  if (spec.platform === 'matrix') {
+                    if (message.op === 'create') {
+                      matrixOwners.delete(message.id);
+                      matrixOwners.set(message.id, message.sender);
+                      if (matrixOwners.size > 2000) {
+                        const oldest = matrixOwners.keys().next().value;
+                        if (oldest !== undefined) matrixOwners.delete(oldest);
+                      }
+                      await store.save(`${scope}:owners`, JSON.stringify([...matrixOwners]));
+                    } else {
+                      const origSender = matrixOwners.get(message.source);
+                      if (!origSender || origSender !== message.sender) return;
+                    }
+                  }
                   const captionField = message.text ? { caption: message.text } : {};
                   let payload: SessionInbound['payload'];
                   if (!message.files.length) {

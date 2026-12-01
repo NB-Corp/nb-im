@@ -246,6 +246,8 @@ test('slack and matrix edits/retractions are dropped by default and emitted unde
       deleted_ts: '1700000000.000500', previous_message: { user: 'U1', text: 'fixed', ts: '1700000000.000500' } } },
   ];
   const matrixEvents = [
+    { type: 'm.room.message', event_id: '$orig', room_id: '!r:example', sender: '@alice:example', origin_server_ts: 1_700_000_008_000,
+      content: { msgtype: 'm.text', body: 'typo' } },
     { type: 'm.room.message', event_id: '$e1', room_id: '!r:example', sender: '@alice:example', origin_server_ts: 1_700_000_009_000,
       content: { msgtype: 'm.text', body: '* fixed', 'm.new_content': { msgtype: 'm.text', body: 'fixed' },
         'm.relates_to': { rel_type: 'm.replace', event_id: '$orig' } } },
@@ -257,7 +259,7 @@ test('slack and matrix edits/retractions are dropped by default and emitted unde
   ] as const) {
     const off = fixture();
     assert.equal((await collect({ ...spec, instance_id: `${platform}-edit-off`, retry_ms: 1, connection: off.connection } as SessionSpec,
-      off, [...raws])).length, 0, platform);
+      off, [...raws])).length, platform === 'matrix' ? 1 : 0, platform);
     const on = fixture();
     const events = await collect({ ...spec, instance_id: `${platform}-edit-on`, retry_ms: 1, include_edits: true,
       connection: on.connection } as SessionSpec, on, [...raws]);
@@ -265,6 +267,7 @@ test('slack and matrix edits/retractions are dropped by default and emitted unde
       ['edit', '1700000000.000500', { type: 'text', text: 'fixed <@bot>' }],
       ['retract', '1700000000.000500', { type: 'text', text: '' }],
     ] : [
+      ['create', '$orig', { type: 'text', text: 'typo' }],
       ['edit', '$orig', { type: 'text', text: 'fixed' }],
       ['retract', '$orig', { type: 'text', text: '' }],
     ]);
@@ -274,6 +277,6 @@ test('slack and matrix edits/retractions are dropped by default and emitted unde
       assert.equal(events[0]?.mentioned, true);
       assert.equal(events[0]?.timestamp, 1_700_000_009_000);
       assert.equal(events[1]?.identity.sender_id, 'U1');
-    } else assert.equal(events[0]?.timestamp, 1_700_000_009_000);
+    } else assert.equal(events[1]?.timestamp, 1_700_000_009_000);
   }
 });

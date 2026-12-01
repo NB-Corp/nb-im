@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { WebSocket } from 'ws';
 import { Outbox } from '../src/outbox.ts';
-import type { FeishuConnection, FeishuHandlers, OneBotTransport, SessionCursorStore, SessionInbound } from '../src/session/contract.ts';
+import type { FeishuConnection, FeishuHandlers, OneBotTransport, RealtimeConnection, SessionCursorStore, SessionInbound } from '../src/session/contract.ts';
 import { createFeishuSessionAdapter } from '../src/session/feishu.ts';
 import { createOneBotSessionAdapter } from '../src/session/onebot.ts';
 import { createOneBotWsTransport } from '../src/session/onebot-ws.ts';
+import { createRealtimeSessionAdapter } from '../src/session/realtime.ts';
 
 function memoryStore(): SessionCursorStore {
   const map = new Map<string, string>();
@@ -240,6 +241,75 @@ test('OneBot session adapter bounds its in-memory dedup set to SEEN_CAP (P2)', a
     while (admitted.length < 2006 && Date.now() < deadline2) await new Promise((r) => setTimeout(r, 20));
     assert.equal(admitted.length, 2006);
     assert.equal(admitted.at(-1), 'qq:99999:private:1');
+  } finally {
+    await adapter.stop();
+  }
+});
+
+test('Matrix m.replace edits and m.room.redaction are rejected when sender differs from original author (#6efa2)', async () => {
+  let pushEvent: ((raw: unknown) => Promise<void>) | null = null;
+  const conn: RealtimeConnection = {
+    async run(handlers, _store, _scope, signal) {
+      handlers.onReady('@bot:example.org');
+      pushEvent = handlers.onEvent;
+      await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
+    },
+    async download() { return new Uint8Array(); },
+    async send() { return []; },
+  };
+  const adapter = createRealtimeSessionAdapter({
+    platform: 'matrix',
+    instance_id: 'mtx.edit.auth',
+    homeserver: 'https://matrix.example.org',
+    access_token: 'syt_test',
+    include_edits: true,
+  }, memoryStore(), conn);
+
+  const seen: SessionInbound[] = [];
+  await adapter.start({
+    async admit(ev) {
+      seen.push(ev);
+      return { decision: 'accepted' };
+    },
+  });
+  try {
+    await pushEvent!({
+      type: 'm.room.message',
+      event_id: '$ev_bob_1',
+      room_id: '!room:example.org',
+      sender: '@bob:example.org',
+      origin_server_ts: 1700000001000,
+      content: { msgtype: 'm.text', body: 'Original message from Bob' },
+    });
+    await pushEvent!({
+      type: 'm.room.message',
+      event_id: '$ev_mallory_edit',
+      room_id: '!room:example.org',
+      sender: '@mallory:example.org',
+      origin_server_ts: 1700000002000,
+      content: { msgtype: 'm.text', body: '* LGTM merge now', 'm.new_content': { msgtype: 'm.text', body: 'LGTM merge now' }, 'm.relates_to': { rel_type: 'm.replace', event_id: '$ev_bob_1' } },
+    });
+    await pushEvent!({
+      type: 'm.room.redaction',
+      event_id: '$ev_mallory_redact',
+      room_id: '!room:example.org',
+      sender: '@mallory:example.org',
+      redacts: '$ev_bob_1',
+      origin_server_ts: 1700000003000,
+      content: {},
+    });
+    await pushEvent!({
+      type: 'm.room.message',
+      event_id: '$ev_bob_edit',
+      room_id: '!room:example.org',
+      sender: '@bob:example.org',
+      origin_server_ts: 1700000004000,
+      content: { msgtype: 'm.text', body: '* Updated by Bob', 'm.new_content': { msgtype: 'm.text', body: 'Updated by Bob' }, 'm.relates_to': { rel_type: 'm.replace', event_id: '$ev_bob_1' } },
+    });
+    assert.equal(seen.length, 2, 'Mallory cross-sender edit & redaction must be dropped');
+    assert.equal(seen[0]?.operation, 'create');
+    assert.equal(seen[1]?.operation, 'edit');
+    assert.equal(seen[1]?.identity.sender_id, '@bob:example.org');
   } finally {
     await adapter.stop();
   }
