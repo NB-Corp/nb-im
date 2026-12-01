@@ -3,8 +3,8 @@ import { isIP } from 'node:net';
 import type { OneBotLink, OneBotTransport, SessionAccount, SessionAdapter, SessionCursorStore,
   SessionIdentity, SessionInbound, SessionInboundPart, SessionLimits, SessionOutbound, SessionReceipt,
   SessionSink, SessionSpec, SessionTarget } from './contract.ts';
-import { accepted, cursorScope, delay, failed, isAbort, unknownReceipt } from './contract.ts';
-import { loadSeen, remember, seenCursor } from './cursor.ts';
+import { accepted, createRecentEventKeySet, cursorScope, delay, failed, isAbort, unknownReceipt } from './contract.ts';
+import { SEEN_CAP, loadSeen, remember, seenCursor } from './cursor.ts';
 import { createSessionRun } from './loop.ts';
 import { createOneBotWsTransport } from './onebot-ws.ts';
 import { sessionFingerprint, shareSession } from './registry.ts';
@@ -109,7 +109,7 @@ function buildOneBot(spec: OneBotSpec, store: SessionCursorStore, key: string): 
   const pending = new Map<string, Pending>();
   let selfHeader = '';
   let seen: string[] = [];
-  const seenSet = new Set<string>();
+  const seenSet = createRecentEventKeySet(SEEN_CAP);
   const inflight = new Set<string>();
   const adapter = {
     platform: 'qq_onebot_v11' as const,

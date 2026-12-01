@@ -169,3 +169,78 @@ test('Outbox configures SQLite busy_timeout=5000 for multi-process locking (P2-7
     outbox.close();
   }
 });
+
+test('OneBot session adapter bounds its in-memory dedup set to SEEN_CAP (P2)', async () => {
+  let frameHandler: ((frame: Record<string, unknown>) => void) | undefined;
+  let closeHandler: (() => void) | undefined;
+  let connectedResolve: (() => void) | undefined;
+  const connected = new Promise<void>((r) => { connectedResolve = r; });
+  const transport: OneBotTransport = {
+    async connect() {
+      return {
+        role: 'universal',
+        send: () => undefined,
+        close: () => { closeHandler?.(); },
+        onFrame: (fn) => { frameHandler = fn; connectedResolve?.(); },
+        onClose: (fn) => { closeHandler = fn; },
+      };
+    },
+    async listen() { throw new Error('unused'); },
+  };
+  const admitted: string[] = [];
+  const adapter = createOneBotSessionAdapter({
+    platform: 'qq_onebot_v11',
+    mode: 'forward',
+    endpoint: 'ws://127.0.0.1:6700/',
+    instance_id: 'qq.bounded.seen',
+    transport,
+  }, memoryStore());
+  await adapter.start({
+    admit: async (event) => {
+      admitted.push(event.event_key);
+      return { decision: 'accepted' };
+    },
+  });
+  try {
+    await connected;
+    assert.ok(frameHandler);
+    for (let i = 1; i <= 2005; i += 1) {
+      frameHandler!({
+        post_type: 'message',
+        message_type: 'private',
+        message_id: i,
+        user_id: 10001,
+        self_id: 99999,
+        time: 1700000000 + i,
+        message: `msg-${i}`,
+      });
+    }
+    const deadline = Date.now() + 5000;
+    while (admitted.length < 2005 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(admitted.length, 2005);
+    frameHandler!({
+      post_type: 'message',
+      message_type: 'private',
+      message_id: 2005,
+      user_id: 10001,
+      self_id: 99999,
+      time: 1700002005,
+      message: 'dup-recent',
+    });
+    frameHandler!({
+      post_type: 'message',
+      message_type: 'private',
+      message_id: 1,
+      user_id: 10001,
+      self_id: 99999,
+      time: 1700000001,
+      message: 'evicted-old',
+    });
+    const deadline2 = Date.now() + 2000;
+    while (admitted.length < 2006 && Date.now() < deadline2) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(admitted.length, 2006);
+    assert.equal(admitted.at(-1), 'qq:99999:private:1');
+  } finally {
+    await adapter.stop();
+  }
+});
